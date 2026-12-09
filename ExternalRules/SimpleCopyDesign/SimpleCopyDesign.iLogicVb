@@ -1,0 +1,419 @@
+'===========================================================
+' iLogic - Inventor 2015
+'
+' Egyszerű Copy Design / Replace Vault nélkül
+'
+' Működés:
+' - Ha a kiválasztott komponens részösszeállítás, akkor csak az .iam fájlról készül másolat.
+' - Az új .iam továbbra is ugyanazokra a belső alkatrészekre és részösszeállításokra hivatkozik.
+' - Ha az új részösszeállításon belül valamelyik komponensről is kell másolat,
+'   akkor arra külön, külön le kell futtatni ezt a szabályt.
+' - Ez kontrollált, lépésenkénti Copy Design működést ad Vault nélkül.
+'
+' Folyamat:
+' 1. Egyetlen komponens kiválasztása
+' 2. Új név bekérése
+' 3. Rajz meglétének ellenőrzése
+' 4. Új modell létrehozása
+' 5. Új rajz létrehozása
+' 6. Rajzban modellreferencia cseréje
+' 7. Összeállításban komponens kicsrélése
+'
+' Feltételezés:
+' - A rajz ugyanabban a mappában van, mint a modell
+' - A rajz neve megegyezik a modell nevével
+'
+' Példa:
+'   REGI.ipt -> REGI.idw
+'   UJ.ipt   -> UJ.idw
+'
+' Fontos:
+' - Részösszeállításnál csak maga az .iam fájl másolódik és kap új nevet.
+' - A benne lévő komponensek nem.
+'===========================================================
+
+Sub Main()
+
+    Dim oAsm As AssemblyDocument
+    oAsm = TryCast(ThisApplication.ActiveDocument, AssemblyDocument)
+
+    If oAsm Is Nothing Then
+        MsgBox("Ezt a szabályt összeállításból kell futtatni.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    Dim oOcc As ComponentOccurrence
+    oOcc = GetSingleOccurrence(oAsm)
+
+    If oOcc Is Nothing Then Exit Sub
+
+    Dim oOldDoc As Document
+
+    Try
+        oOldDoc = oOcc.Definition.Document
+    Catch
+        MsgBox("A kijelölt komponens dokumentuma nem érhető el.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End Try
+
+    If oOldDoc Is Nothing Then Exit Sub
+
+    If Trim(oOldDoc.FullFileName) = "" Then
+        MsgBox("A kijelölt komponens nincs fájlba mentve.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    If Not (oOldDoc.DocumentType = DocumentTypeEnum.kPartDocumentObject Or _
+            oOldDoc.DocumentType = DocumentTypeEnum.kAssemblyDocumentObject) Then
+
+        MsgBox("Csak alkatrész vagy részösszeállítás cserélhető.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    Dim oldModelFullName As String
+    Dim oldFolder As String
+    Dim oldBaseName As String
+    Dim oldExt As String
+
+    oldModelFullName = oOldDoc.FullFileName
+    oldFolder = System.IO.Path.GetDirectoryName(oldModelFullName)
+    oldBaseName = System.IO.Path.GetFileNameWithoutExtension(oldModelFullName)
+    oldExt = System.IO.Path.GetExtension(oldModelFullName)
+
+    Dim oldDrawingFullName As String
+    oldDrawingFullName = FindDrawing(oldFolder, oldBaseName)
+
+    Dim hasDrawing As Boolean
+    hasDrawing = (oldDrawingFullName <> "")
+
+    If Not hasDrawing Then
+        If MsgBox("A kijelölt modellhez nem található rajz." & vbCrLf & _
+                  "Folytatod a modell másolását és cseréjét rajz nélkül?", _
+                  vbYesNo Or vbQuestion Or vbDefaultButton2, _
+                  "iLogic Replace") <> vbYes Then
+            Exit Sub
+        End If
+    End If
+
+    Dim newBaseName As String
+    newBaseName = InputBox("Add meg az új fájlnevet kiterjesztés nélkül:", _
+                           "Új név", _
+                           oldBaseName & "_UJ")
+
+    newBaseName = CleanBaseName(newBaseName)
+
+    If newBaseName = "" Then Exit Sub
+
+    If HasInvalidFileNameChars(newBaseName) Then
+        MsgBox("Az új fájlnév érvénytelen karaktert tartalmaz.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    Dim newModelFullName As String
+    Dim newDrawingFullName As String
+    Dim drawingExt As String
+
+    If hasDrawing Then
+        drawingExt = System.IO.Path.GetExtension(oldDrawingFullName)
+        newDrawingFullName = System.IO.Path.Combine(oldFolder, newBaseName & drawingExt)
+    End If
+
+    newModelFullName = System.IO.Path.Combine(oldFolder, newBaseName & oldExt)
+
+    If SamePath(oldModelFullName, newModelFullName) Then
+        MsgBox("Az új modell neve nem lehet azonos a régivel.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    If hasDrawing AndAlso SamePath(oldDrawingFullName, newDrawingFullName) Then
+        MsgBox("Az új rajz neve nem lehet azonos a régivel.", _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    If System.IO.File.Exists(newModelFullName) Then
+        MsgBox("Már létezik ilyen modellfájl:" & vbCrLf & _
+               newModelFullName, _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    If hasDrawing AndAlso System.IO.File.Exists(newDrawingFullName) Then
+        MsgBox("Már létezik ilyen rajzfájl:" & vbCrLf & _
+               newDrawingFullName, _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    '-------------------------------
+    ' Modell másolása
+    '-------------------------------
+
+    Try
+        oOldDoc.SaveAs(newModelFullName, True)
+    Catch ex As Exception
+        MsgBox("Nem sikerült a modell másolása." & vbCrLf & vbCrLf & _
+               ex.Message, _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End Try
+
+    '-------------------------------
+    ' Rajz másolása
+    '-------------------------------
+
+    If hasDrawing Then
+        Try
+            System.IO.File.Copy(oldDrawingFullName, newDrawingFullName, False)
+        Catch ex As Exception
+            MsgBox("Nem sikerült a rajz másolása." & vbCrLf & vbCrLf & _
+                   ex.Message, _
+                   vbCritical, _
+                   "iLogic Replace")
+            Exit Sub
+        End Try
+
+        '-------------------------------
+        ' Modellreferencia cseréje az új rajzban
+        '-------------------------------
+
+        Dim replacedReferenceCount As Integer
+
+        Try
+            replacedReferenceCount = ReplaceModelReferenceInDrawing(newDrawingFullName, _
+                                                                    oldModelFullName, _
+                                                                    newModelFullName)
+        Catch ex As Exception
+            MsgBox("A rajz elkészült, de a modellreferencia cseréje nem sikerült." & vbCrLf & vbCrLf & _
+                   ex.Message, _
+                   vbCritical, _
+                   "iLogic Replace")
+            Exit Sub
+        End Try
+
+        If replacedReferenceCount = 0 Then
+            MsgBox("Az új rajzban nem találtam a régi modellreferenciát." & vbCrLf & vbCrLf & _
+                   "Új rajz:" & vbCrLf & newDrawingFullName, _
+                   vbCritical, _
+                   "iLogic Replace")
+            Exit Sub
+        End If
+    End If
+
+    '-------------------------------
+    ' Komponens replace az összeállításban
+    '-------------------------------
+
+    Try
+        oOcc.Replace(newModelFullName, False)
+        oAsm.Update()
+    Catch ex As Exception
+        MsgBox("A fájlok elkészültek, de az összeállításban nem sikerült a replace." & vbCrLf & vbCrLf & _
+               ex.Message, _
+               vbCritical, _
+               "iLogic Replace")
+        Exit Sub
+    End Try
+
+    If Not hasDrawing Then
+        MsgBox("Kész. Csak modell készült, rajz nélkül." & vbCrLf & vbCrLf & _
+               "Régi modell:" & vbCrLf & oldModelFullName & vbCrLf & vbCrLf & _
+               "Új modell:" & vbCrLf & newModelFullName, _
+               vbInformation, _
+               "iLogic Replace")
+        Exit Sub
+    End If
+
+    MsgBox("Kész." & vbCrLf & vbCrLf & _
+           "Régi modell:" & vbCrLf & oldModelFullName & vbCrLf & vbCrLf & _
+           "Új modell:" & vbCrLf & newModelFullName & vbCrLf & vbCrLf & _
+           "Régi rajz:" & vbCrLf & oldDrawingFullName & vbCrLf & vbCrLf & _
+           "Új rajz:" & vbCrLf & newDrawingFullName, _
+           vbInformation, _
+           "iLogic Replace")
+
+End Sub
+
+
+Function GetSingleOccurrence(ByVal oAsm As AssemblyDocument) As ComponentOccurrence
+
+    Dim selectedCount As Integer
+    Dim selectedOcc As ComponentOccurrence
+
+    selectedCount = 0
+    selectedOcc = Nothing
+
+    Try
+        If oAsm.SelectSet.Count > 0 Then
+
+            For i As Integer = 1 To oAsm.SelectSet.Count
+
+                If TypeOf oAsm.SelectSet.Item(i) Is ComponentOccurrence Then
+                    selectedCount = selectedCount + 1
+                    selectedOcc = CType(oAsm.SelectSet.Item(i), ComponentOccurrence)
+                End If
+
+            Next
+
+            If selectedCount <> 1 Or oAsm.SelectSet.Count <> 1 Then
+                MsgBox("Pontosan egy alkatrészt vagy részösszeállítást jelölj ki." & vbCrLf & _
+                       "Több kijelöléssel a szabály nem fut.", _
+                       vbCritical, _
+                       "iLogic Replace")
+                Return Nothing
+            End If
+
+            Return selectedOcc
+
+        End If
+
+    Catch
+        Return Nothing
+    End Try
+
+    Try
+        Dim pickedObj As Object
+
+        pickedObj = ThisApplication.CommandManager.Pick( _
+                    SelectionFilterEnum.kAssemblyOccurrenceFilter, _
+                    "Válaszd ki a cserélendő alkatrészt vagy részösszeállítást")
+
+        If Not pickedObj Is Nothing AndAlso TypeOf pickedObj Is ComponentOccurrence Then
+            Return CType(pickedObj, ComponentOccurrence)
+        End If
+
+    Catch
+    End Try
+
+    Return Nothing
+
+End Function
+
+
+Function FindDrawing(ByVal folder As String, ByVal baseName As String) As String
+
+    Dim idwPath As String
+    Dim dwgPath As String
+
+    idwPath = System.IO.Path.Combine(folder, baseName & ".idw")
+    dwgPath = System.IO.Path.Combine(folder, baseName & ".dwg")
+
+    If System.IO.File.Exists(idwPath) Then Return idwPath
+    If System.IO.File.Exists(dwgPath) Then Return dwgPath
+
+    Return ""
+
+End Function
+
+
+Function ReplaceModelReferenceInDrawing(ByVal drawingFullName As String, _
+                                        ByVal oldModelFullName As String, _
+                                        ByVal newModelFullName As String) As Integer
+
+    Dim oDraw As DrawingDocument
+    Dim replacedCount As Integer
+
+    oDraw = Nothing
+    replacedCount = 0
+
+    Try
+        oDraw = CType(ThisApplication.Documents.Open(drawingFullName, False), DrawingDocument)
+
+        Dim fds As FileDescriptorsEnumerator
+        fds = oDraw.File.ReferencedFileDescriptors
+
+        For Each fd As FileDescriptor In fds
+
+            Try
+                If SamePath(fd.FullFileName, oldModelFullName) Then
+                    fd.ReplaceReference(newModelFullName)
+                    replacedCount = replacedCount + 1
+                End If
+            Catch
+            End Try
+
+        Next
+
+        oDraw.Update()
+        oDraw.Save()
+        oDraw.Close(True)
+
+    Catch ex As Exception
+
+        Try
+            If Not oDraw Is Nothing Then oDraw.Close(False)
+        Catch
+        End Try
+
+        Throw ex
+
+    End Try
+
+    Return replacedCount
+
+End Function
+
+
+Function CleanBaseName(ByVal rawName As String) As String
+
+    Dim s As String
+    s = Trim(rawName)
+
+    If s = "" Then Return ""
+
+    If s.ToLower().EndsWith(".ipt") Or _
+       s.ToLower().EndsWith(".iam") Or _
+       s.ToLower().EndsWith(".idw") Or _
+       s.ToLower().EndsWith(".dwg") Then
+
+        s = System.IO.Path.GetFileNameWithoutExtension(s)
+    End If
+
+    Return Trim(s)
+
+End Function
+
+
+Function HasInvalidFileNameChars(ByVal fileName As String) As Boolean
+
+    For Each c As Char In System.IO.Path.GetInvalidFileNameChars()
+        If fileName.IndexOf(c) >= 0 Then Return True
+    Next
+
+    Return False
+
+End Function
+
+
+Function SamePath(ByVal path1 As String, ByVal path2 As String) As Boolean
+
+    Try
+        Dim p1 As String
+        Dim p2 As String
+
+        p1 = System.IO.Path.GetFullPath(path1).TrimEnd("\"c)
+        p2 = System.IO.Path.GetFullPath(path2).TrimEnd("\"c)
+
+        Return String.Equals(p1, p2, System.StringComparison.OrdinalIgnoreCase)
+
+    Catch
+        Return String.Equals(path1, path2, System.StringComparison.OrdinalIgnoreCase)
+    End Try
+
+End Function

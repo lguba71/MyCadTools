@@ -1,0 +1,365 @@
+﻿'===========================================================
+' iLogic - Inventor 2016
+'
+' ExportInMiddleOfToleranceRange - v0.1
+' Standard Part STEP-export az Inventor saját Median értékeivel.
+'
+' Működés:
+' - ModelParameter és UserParameter: Symmetric, Deviation, Limits és Fits.
+' - Cél: aktív projekt Workspace\STEP\<modell>_MoT_<Revision Number>.stp.
+' - AP214 export; meglévő célfájlnál felülírási kérdés.
+'
+' Folyamat:
+' 1. Standard, mentett .ipt, projekt, revízió és célfájl ellenőrzése
+' 2. Eredeti paraméterállapotok és geometriai ellenőrző adatok mentése
+' 3. Támogatott paraméterek kMedianValue állapotra állítása és Update2
+' 4. STEP export egyedi ideiglenes mappába
+' 5. Finally: eredeti típusok visszaállítása, Update2 és Transaction.Abort
+' 6. Modellállapot és STEP ellenőrzése, majd végleges fájl közzététele
+'
+' Fontos:
+' - Sheet Metal nem támogatott; kizárólag PRO funkció.
+' - Nincs saját midpoint-számítás, dokumentummentés vagy riportfájl.
+' - A probe Median/visszagörgetés tesztje Inventor 2016-ban sikeres volt.
+' - A teljes STEP-folyamat 2016-os manuális tesztje még szükséges: TEST.md.
+' - Összeomlás vagy hibás helyreállítási API esetére nincs feltétlen garancia.
+'===========================================================
+
+Imports Inventor
+Imports System.Collections.Generic
+Imports System.IO
+Imports System.Text
+Imports File = System.IO.File
+Imports Path = System.IO.Path
+
+Sub Main()
+    Dim stageFolder As String = ""
+    Dim message As String = ""
+    Dim succeeded As Boolean = False
+    Try
+        Dim doc As PartDocument = TryCast(ThisApplication.ActiveDocument, PartDocument)
+        If doc Is Nothing Then Throw New Exception("Csak standard Part (.ipt) támogatott.")
+        If TypeOf doc.ComponentDefinition Is SheetMetalComponentDefinition Then
+            Throw New Exception("Sheet Metal nem támogatott formátum.")
+        End If
+        If String.IsNullOrEmpty(doc.FullFileName) OrElse Not File.Exists(doc.FullFileName) Then
+            Throw New Exception("Előbb mentsd el az alkatrészt .ipt fájlként.")
+        End If
+        If Not String.Equals(Path.GetExtension(doc.FullFileName), ".ipt", StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception("Csak .ipt fájl támogatott.")
+        End If
+        If Not doc.IsModifiable Then Throw New Exception("Az alkatrész nem módosítható.")
+        If doc.RequiresUpdate Then
+            Throw New Exception("A kiinduló modell frissítést igényel. Frissítsd, javítsd az esetleges hibákat, majd futtasd újra.")
+        End If
+        Dim dirtyBefore As Boolean = doc.Dirty
+        Dim revision As String = ReadRevision(doc)
+        ValidateRevision(revision)
+        Dim workspace As String = ThisApplication.DesignProjectManager.ActiveDesignProject.WorkspacePath
+        If String.IsNullOrEmpty(workspace) OrElse Not Path.IsPathRooted(workspace) OrElse Not Directory.Exists(workspace) Then
+            Throw New Exception("Az aktív Inventor projekt Workspace mappája nem érhető el vagy nem abszolút útvonal.")
+        End If
+        Dim targetFolder As String = Path.Combine(workspace, "STEP")
+        Dim target As String = Path.Combine(targetFolder, Path.GetFileNameWithoutExtension(doc.FullFileName) & "_MoT_" & revision & ".stp")
+        Dim replaceExisting As Boolean = File.Exists(target)
+        Dim oldTargetHash As String = ""
+        If replaceExisting Then
+            oldTargetHash = FileHash(target)
+            If System.Windows.Forms.MessageBox.Show( _
+                "A STEP már létezik. Felülírod?" & vbCrLf & target, "Median STEP export", _
+                System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Warning, _
+                System.Windows.Forms.MessageBoxDefaultButton.Button2) <> System.Windows.Forms.DialogResult.Yes Then Exit Sub
+        End If
+
+        Dim translator As TranslatorAddIn = TryCast(ThisApplication.ApplicationAddIns.ItemById( _
+            "{90AF7F40-0C01-11D5-8E83-0010B541CD80}"), TranslatorAddIn)
+        If translator Is Nothing Then Throw New Exception("A STEP Translator nem érhető el.")
+        If Not translator.Activated Then translator.Activate()
+        Dim context As TranslationContext = ThisApplication.TransientObjects.CreateTranslationContext()
+        context.Type = IOMechanismEnum.kFileBrowseIOMechanism
+        Dim options As NameValueMap = ThisApplication.TransientObjects.CreateNameValueMap()
+        If Not translator.HasSaveCopyAsOptions(doc, context, options) Then
+            Throw New Exception("A STEP Translator nem biztosít SaveCopyAs opciókat ehhez a dokumentumhoz.")
+        End If
+        ' Autodesk Export to STEP sample: 2 = AP203, 3 = AP214.
+        options.Value("ApplicationProtocolType") = 3
+
+        Dim states As List(Of ParameterState) = CaptureParameters(doc)
+        Dim geometry As List(Of Double) = CaptureGeometry(doc)
+        Dim medianCount As Integer = 0
+        For Each state As ParameterState In states
+            If state.UseMedian Then medianCount += 1
+        Next
+        Directory.CreateDirectory(targetFolder)
+        stageFolder = Path.Combine(targetFolder, ".MoT-" & Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory(stageFolder)
+        Dim stageFile As String = Path.Combine(stageFolder, Path.GetFileName(target))
+        ExportAndRestore(doc, states, geometry, dirtyBefore, translator, context, options, stageFile)
+
+        ' Publish only after verified restoration; never delete an existing STEP first.
+        If replaceExisting Then
+            If Not File.Exists(target) OrElse FileHash(target) <> oldTargetHash Then
+                Throw New Exception("A célfájl az engedélyezés óta megváltozott. Nem írtam felül; futtasd újra.")
+            End If
+            File.Replace(stageFile, target, Nothing)
+        Else
+            ' Move fails rather than overwrite a file created meanwhile.
+            File.Move(stageFile, target)
+        End If
+        succeeded = True
+        Dim revisionText As String = revision
+        If revision = "" Then revisionText = "nincs kitöltve"
+        message = "STEP-export sikeres (AP214)." & vbCrLf & target & vbCrLf & _
+            "Median állapotban exportált paraméterek: " & medianCount.ToString() & vbCrLf & _
+            "Revision Number: " & revisionText
+    Catch ex As Exception
+        message = "STEP-export sikertelen. " & ex.Message
+    Finally
+        If stageFolder <> "" AndAlso Directory.Exists(stageFolder) Then
+            Try
+                ' Only our uniquely named stage directory; no recursive deletion.
+                For Each stagePath As String In Directory.GetFiles(stageFolder)
+                    File.Delete(stagePath)
+                Next
+                Directory.Delete(stageFolder, False)
+            Catch ex As Exception
+                message &= vbCrLf & "Ideiglenes fájl takarítása sikertelen: " & stageFolder & vbCrLf & ex.Message
+            End Try
+        End If
+    End Try
+    Dim icon As System.Windows.Forms.MessageBoxIcon = System.Windows.Forms.MessageBoxIcon.Error
+    If succeeded Then icon = System.Windows.Forms.MessageBoxIcon.Information
+    System.Windows.Forms.MessageBox.Show(message, "Median STEP export v0.1", _
+        System.Windows.Forms.MessageBoxButtons.OK, icon)
+End Sub
+
+Function ReadRevision(ByVal doc As PartDocument) As String
+    ' Summary Information internal GUID + Revision Number PropId: language-independent.
+    Dim summary As PropertySet = doc.PropertySets.Item("{F29F85E0-4FF9-1068-AB91-08002B27B3D9}")
+    For Each prop As Inventor.Property In summary
+        If prop.PropId = 9 Then
+            If prop.Value Is Nothing Then Return ""
+            Return Convert.ToString(prop.Value, System.Globalization.CultureInfo.InvariantCulture)
+        End If
+    Next
+    Return ""
+End Function
+
+Sub ValidateRevision(ByVal revision As String)
+    If revision.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 Then
+        Throw New Exception("A Revision Number fájlnévben tiltott karaktert tartalmaz: [" & revision & "]. Javítsd az iProperty értékét; nem módosítottam.")
+    End If
+End Sub
+
+Function CaptureParameters(ByVal doc As PartDocument) As List(Of ParameterState)
+    Dim states As New List(Of ParameterState)()
+    ' Snapshot ALL parameters, including excluded/reference types; only approved types are written.
+    For Each p As Inventor.Parameter In doc.ComponentDefinition.Parameters
+        Dim state As New ParameterState()
+        state.Name = p.Name
+        state.Expression = p.Expression
+        state.Value = p.Value
+        state.Numeric = Not (TypeOf state.Value Is String OrElse TypeOf state.Value Is Boolean)
+        If state.Numeric Then
+            state.OriginalType = p.ModelValueType
+            state.ModelValue = p.ModelValue
+            state.ToleranceType = p.Tolerance.ToleranceType
+            state.UseMedian = (TypeOf p Is ModelParameter OrElse TypeOf p Is UserParameter) AndAlso _
+                IsTargetTolerance(state.ToleranceType)
+        End If
+        states.Add(state)
+    Next
+    Return states
+End Function
+
+Sub ExportAndRestore(ByVal doc As PartDocument, ByVal states As List(Of ParameterState), _
+    ByVal geometry As List(Of Double), ByVal dirtyBefore As Boolean, ByVal translator As TranslatorAddIn, _
+    ByVal context As TranslationContext, ByVal options As NameValueMap, ByVal stageFile As String)
+
+    Dim transaction As Inventor.Transaction = Nothing
+    Dim failures As New StringBuilder()
+    Dim exportedHash As String = ""
+    Try
+        transaction = ThisApplication.TransactionManager.StartTransaction(doc, "Median STEP - rollback only")
+        If transaction Is Nothing Then Throw New Exception("Nem indult helyreállítható tranzakció; nem módosítottam paramétert.")
+        For Each state As ParameterState In states
+            If state.UseMedian Then
+                ' Record BEFORE setter: failed COM calls may have modified state.
+                state.WriteAttempted = True
+                Dim p As Inventor.Parameter = doc.ComponentDefinition.Parameters.Item(state.Name)
+                p.ModelValueType = ModelValueTypeEnum.kMedianValue
+                If p.ModelValueType <> ModelValueTypeEnum.kMedianValue Then
+                    Throw New Exception("Median visszaolvasási hiba: " & state.Name)
+                End If
+            End If
+        Next
+        If Not doc.Update2(False) OrElse doc.RequiresUpdate Then
+            Throw New Exception("A Median állapotban a modellfrissítés sikertelen. Nem készült STEP.")
+        End If
+        ' Recheck after update, in case an event/rule changed the requested settings.
+        For Each state As ParameterState In states
+            If state.Numeric Then
+                Dim expected As ModelValueTypeEnum = state.OriginalType
+                If state.UseMedian Then expected = ModelValueTypeEnum.kMedianValue
+                If doc.ComponentDefinition.Parameters.Item(state.Name).ModelValueType <> expected Then
+                    Throw New Exception("Az Update megváltoztatta a ModelValueType állapotot: " & state.Name)
+                End If
+            End If
+        Next
+        Dim data As DataMedium = ThisApplication.TransientObjects.CreateDataMedium()
+        data.FileName = stageFile
+        translator.SaveCopyAs(doc, context, options, data)
+        ValidateStep(stageFile)
+        exportedHash = FileHash(stageFile)
+    Catch ex As Exception
+        failures.AppendLine("Export: " & ex.Message)
+    Finally
+        If transaction IsNot Nothing Then
+            ' Every attempted parameter gets its own Try: one failure must not skip the rest.
+            For Each state As ParameterState In states
+                If state.WriteAttempted Then
+                    Try
+                        Dim p As Inventor.Parameter = doc.ComponentDefinition.Parameters.Item(state.Name)
+                        p.ModelValueType = state.OriginalType
+                        If p.ModelValueType <> state.OriginalType Then Throw New Exception("Visszaolvasási eltérés.")
+                    Catch ex As Exception
+                        failures.AppendLine("Restore / " & state.Name & ": " & ex.Message)
+                    End Try
+                End If
+            Next
+            Try
+                If Not doc.Update2(False) OrElse doc.RequiresUpdate Then Throw New Exception("Az eredeti állapot frissítése sikertelen.")
+            Catch ex As Exception
+                failures.AppendLine("Restore Update: " & ex.Message)
+            Finally
+                Try
+                    transaction.Abort()
+                Catch ex As Exception
+                    failures.AppendLine("Transaction.Abort: " & ex.Message & " Ne mentsd a dokumentumot; ellenőrizd az eredeti állapotot.")
+                End Try
+            End Try
+            Try
+                VerifyRestored(doc, states, geometry, dirtyBefore)
+            Catch ex As Exception
+                failures.AppendLine("Helyreállítás utóellenőrzése: " & ex.Message & " Ne mentsd a dokumentumot; ellenőrizd az eredeti állapotot.")
+            End Try
+        End If
+    End Try
+    If failures.Length > 0 Then Throw New Exception(failures.ToString())
+    ' Explicitly detect if Abort removed/changed the translator output in this Inventor build.
+    ValidateStep(stageFile)
+    If exportedHash = "" OrElse FileHash(stageFile) <> exportedHash Then
+        Throw New Exception("A STEP a visszagörgetés során megváltozott. A végleges fájl nem készült el.")
+    End If
+End Sub
+
+Sub VerifyRestored(ByVal doc As PartDocument, ByVal states As List(Of ParameterState), _
+    ByVal geometry As List(Of Double), ByVal dirtyBefore As Boolean)
+    If doc.RequiresUpdate Then Throw New Exception("A visszagörgetett dokumentum frissítést igényel.")
+    If doc.ComponentDefinition.Parameters.Count <> states.Count Then Throw New Exception("Eltérő paraméterszám.")
+    For Each state As ParameterState In states
+        Dim p As Inventor.Parameter = doc.ComponentDefinition.Parameters.Item(state.Name)
+        If p.Expression <> state.Expression OrElse Not Object.Equals(p.Value, state.Value) Then
+            Throw New Exception("Eltérő expression/érték: " & state.Name)
+        End If
+        If state.Numeric Then
+            If p.ModelValueType <> state.OriginalType OrElse p.ModelValue <> state.ModelValue OrElse _
+                p.Tolerance.ToleranceType <> state.ToleranceType Then
+                Throw New Exception("Eltérő ModelValueType/ModelValue/tolerance: " & state.Name)
+            End If
+        End If
+    Next
+    Dim restored As List(Of Double) = CaptureGeometry(doc)
+    If restored.Count <> geometry.Count Then Throw New Exception("Eltérő geometriai struktúra.")
+    For i As Integer = 0 To geometry.Count - 1
+        If Math.Abs(restored(i) - geometry(i)) > 0.00000001 * Math.Max(1.0, Math.Abs(geometry(i))) Then
+            Throw New Exception("Eltérő geometriai ellenőrző adat, index: " & i.ToString())
+        End If
+    Next
+    If doc.Dirty <> dirtyBefore Then
+        Throw New Exception("A Dirty állapot eltér a futás előttitől. Nem állítottam kézzel és nem mentettem; a végleges STEP nem készül el.")
+    End If
+End Sub
+
+Function CaptureGeometry(ByVal doc As PartDocument) As List(Of Double)
+    ' Sanity check, not a proof of B-Rep identity. Abort is the primary geometry restore.
+    Dim result As New List(Of Double)()
+    result.Add(doc.ComponentDefinition.SurfaceBodies.Count)
+    For Each body As SurfaceBody In doc.ComponentDefinition.SurfaceBodies
+        result.Add(body.Faces.Count)
+        result.Add(body.Edges.Count)
+        result.Add(If(body.IsSolid, 1.0, 0.0))
+        If body.IsSolid Then result.Add(body.Volume(0.000001))
+        Dim bounds As Inventor.Box = body.RangeBox
+        result.Add(bounds.MinPoint.X)
+        result.Add(bounds.MinPoint.Y)
+        result.Add(bounds.MinPoint.Z)
+        result.Add(bounds.MaxPoint.X)
+        result.Add(bounds.MaxPoint.Y)
+        result.Add(bounds.MaxPoint.Z)
+    Next
+    Return result
+End Function
+
+Function IsTargetTolerance(ByVal value As ToleranceTypeEnum) As Boolean
+    Select Case value
+        Case ToleranceTypeEnum.kSymmetricTolerance, ToleranceTypeEnum.kDeviationTolerance, _
+            ToleranceTypeEnum.kLimitLinearTolerance, ToleranceTypeEnum.kLimitsStackedTolerance, _
+            ToleranceTypeEnum.kLimitsFitsLinearTolerance, ToleranceTypeEnum.kLimitsFitsStackedTolerance, _
+            ToleranceTypeEnum.kLimitsFitsShowSizeTolerance, ToleranceTypeEnum.kLimitsFitsShowTolerance
+            Return True
+        Case Else
+            Return False
+    End Select
+End Function
+
+Function FileHash(ByVal fileName As String) As String
+    Using stream As FileStream = File.OpenRead(fileName)
+        Using sha As System.Security.Cryptography.SHA256 = System.Security.Cryptography.SHA256.Create()
+            Return Convert.ToBase64String(sha.ComputeHash(stream))
+        End Using
+    End Using
+End Function
+
+Sub ValidateStep(ByVal fileName As String)
+    If Not File.Exists(fileName) OrElse New FileInfo(fileName).Length = 0 Then
+        Throw New Exception("A STEP Translator nem hozott létre nem üres fájlt.")
+    End If
+    Dim header As New StringBuilder()
+    Using reader As New StreamReader(fileName)
+        While Not reader.EndOfStream AndAlso header.Length < 65536
+            Dim line As String = reader.ReadLine()
+            header.AppendLine(line)
+            If line.IndexOf("ENDSEC;", StringComparison.OrdinalIgnoreCase) >= 0 Then Exit While
+        End While
+    End Using
+    Dim text As String = header.ToString().ToUpperInvariant()
+    If Not text.Contains("ISO-10303-21;") OrElse Not System.Text.RegularExpressions.Regex.IsMatch( _
+        text, "FILE_SCHEMA\s*\(\s*\(\s*'AUTOMOTIVE_DESIGN(?:_CC2)?(?:\s*\{[0-9\s]+\})?\s*'", _
+        System.Text.RegularExpressions.RegexOptions.Singleline) Then
+        Throw New Exception("A STEP fejléc nem igazolja az AP214 AUTOMOTIVE_DESIGN sémát. Ellenőrizendő a 2016-os translator opció.")
+    End If
+    Using stream As FileStream = File.OpenRead(fileName)
+        Dim size As Integer = CInt(Math.Min(512L, stream.Length))
+        Dim tail(size - 1) As Byte
+        stream.Seek(-size, SeekOrigin.End)
+        Using reader As New BinaryReader(stream)
+            tail = reader.ReadBytes(size)
+        End Using
+        If Not Encoding.ASCII.GetString(tail).Trim().EndsWith("END-ISO-10303-21;", StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception("A STEP lezáró szakasza hiányzik; a fájl nem kerül a végleges célra.")
+        End If
+    End Using
+End Sub
+
+Class ParameterState
+    Public Name As String
+    Public Expression As String
+    Public Value As Object
+    Public Numeric As Boolean
+    Public OriginalType As ModelValueTypeEnum
+    Public ModelValue As Double
+    Public ToleranceType As ToleranceTypeEnum
+    Public UseMedian As Boolean
+    Public WriteAttempted As Boolean
+End Class

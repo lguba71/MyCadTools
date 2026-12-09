@@ -1,0 +1,630 @@
+' ============================================================
+' SimpleReplaceDesign.iLogicVb
+'
+' Application:
+'   SimpleReplaceDesign
+'
+' Version:
+'   v1.0.0
+'
+' Platform:
+'   Autodesk Inventor 2016
+'
+' Purpose:
+'   Replace one selected component occurrence with another
+'   component's referenced model in the active assembly.
+'
+' Scope v1.0.0:
+'   - Active assembly only
+'   - Direct IPT/IAM component occurrences
+'   - Selection from the graphics window or model browser
+'   - Event-driven selection with automatic 1-to-2 transition
+'   - One occurrence replacement per operation
+'   - OK and Apply operations
+'   - Assembly update after replacement
+'   - Constraint and Joint health verification
+'   - Diagnostic warnings without automatic repair
+'   - Compact modeless interface
+'   - Initial position near the upper-left of the active Inventor view
+'     when view coordinates are available
+'
+' Not included yet:
+'   - Automatic document save
+'   - Automatic Constraint or Joint repair
+'   - Ground Component option
+'   - Nested occurrence selection
+'   - Automatic replacement of all matching occurrences
+'   - Automatic rollback after replacement
+' ============================================================
+
+AddReference "System.Drawing.dll"
+Imports Inventor
+Imports System.Windows.Forms
+Imports System.Drawing
+Imports System.Collections.Generic
+Imports System.Runtime.InteropServices
+
+Sub Main()
+    If ThisApplication.ActiveDocument Is Nothing OrElse Not TypeOf ThisApplication.ActiveDocument Is AssemblyDocument Then
+        MessageBox.Show("Open an assembly document.", "SimpleReplaceDesign")
+        Return
+    End If
+    Dim window As New ReplaceDesignWindow(ThisApplication, CType(ThisApplication.ActiveDocument, AssemblyDocument))
+    window.Show(New ReplaceDesignOwner(New IntPtr(ThisApplication.MainFrameHWND)))
+End Sub
+
+Public Class ReplaceDesignOwner
+    Implements IWin32Window
+    Private value As IntPtr
+    Public Sub New(handle As IntPtr)
+        value = handle
+    End Sub
+    Public ReadOnly Property Handle As IntPtr Implements IWin32Window.Handle
+        Get
+            Return value
+        End Get
+    End Property
+End Class
+
+Public Class ReplaceDesignWindow
+    Inherits Form
+    Private app As Inventor.Application
+    Private asm As AssemblyDocument
+    Private source As ComponentOccurrence
+    Private sourceIdentity As String
+    Private target As ComponentOccurrence
+    Private targetIdentity As String
+    Private sourceName As Label
+    Private targetName As Label
+    Private okButton As Button
+    Private applyButton As Button
+    Private picker1 As Button
+    Private picker2 As Button
+    Private prompt As Label
+    Private interaction As InteractionEvents
+    Private selector As SelectEvents
+    Private documentEvents As ApplicationEvents
+    Private activeField As Integer
+    Private pending As Boolean
+    Private stopping As Boolean
+    Private started As Boolean
+    Private ReadOnly occurrenceToolTip As New ToolTip()
+
+    Public Sub New(inv As Inventor.Application, doc As AssemblyDocument)
+        app = inv
+        asm = doc
+        Text = "SimpleReplaceDesign"
+        FormBorderStyle = FormBorderStyle.FixedDialog
+        MaximizeBox = False
+        MinimizeBox = False
+        ShowInTaskbar = False
+        PositionAtGraphicsView()
+        ClientSize = New Size(384, 153)
+
+        prompt = New Label()
+        prompt.SetBounds(12, 10, ClientSize.Width - 24, 32)
+        Controls.Add(prompt)
+
+        picker1 = MakeButton("1", 12, 44, 32, AddressOf SelectSource)
+        picker1.AccessibleName = "Component to replace"
+        sourceName = MakeSelectionLabel(44)
+        picker2 = MakeButton("2", 12, 77, 32, AddressOf SelectTarget)
+        picker2.AccessibleName = "Replacement component"
+        targetName = MakeSelectionLabel(77)
+        CancelButton = MakeButton("Cancel", 120, 115, 80, AddressOf CloseWindow)
+        okButton = MakeButton("OK", 206, 115, 80, AddressOf ExecuteOK)
+        applyButton = MakeButton("Apply", 292, 115, 80, AddressOf ExecuteApply)
+        RefreshState()
+    End Sub
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure ScreenPoint
+        Public X As Integer
+        Public Y As Integer
+    End Structure
+
+    <DllImport("user32.dll", ExactSpelling:=True)>
+    Private Shared Function ClientToScreen(windowHandle As IntPtr, ByRef point As ScreenPoint) As Boolean
+    End Function
+
+    Private Sub PositionAtGraphicsView()
+        StartPosition = FormStartPosition.WindowsDefaultLocation
+        Try
+            Dim graphicsView As Inventor.View = app.ActiveView
+            If graphicsView Is Nothing Then Return
+
+            Dim origin As New ScreenPoint()
+            If ClientToScreen(New IntPtr(graphicsView.HWND), origin) Then
+                Location = New System.Drawing.Point(origin.X + 8, origin.Y + 8)
+            Else
+                ' Same view-window fallback as the Interference Inspector layout.
+                Dim viewTop As Integer
+                Dim viewLeft As Integer
+                Dim viewHeight As Integer
+                Dim viewWidth As Integer
+                graphicsView.GetWindowExtents(viewTop, viewLeft, viewHeight, viewWidth)
+                If viewWidth <= 0 OrElse viewHeight <= 0 Then Return
+                Location = New System.Drawing.Point(viewLeft + 8, viewTop + 8)
+            End If
+            StartPosition = FormStartPosition.Manual
+        Catch ex As System.Runtime.InteropServices.COMException
+            ' Inventor can leave the graphics view unavailable during a window transition.
+        End Try
+    End Sub
+
+    Private Function MakeButton(caption As String, x As Integer, y As Integer, width As Integer, handler As EventHandler) As Button
+        Dim button As New Button()
+        button.Text = caption
+        button.SetBounds(x, y, width, 28)
+        AddHandler button.Click, handler
+        Controls.Add(button)
+        Return button
+    End Function
+
+    Private Function MakeSelectionLabel(y As Integer) As Label
+        Dim selectionLabel As New Label()
+        selectionLabel.AutoEllipsis = True
+        selectionLabel.TextAlign = ContentAlignment.MiddleLeft
+        selectionLabel.SetBounds(52, y + 5, ClientSize.Width - 64, 18)
+        Controls.Add(selectionLabel)
+        Return selectionLabel
+    End Function
+
+    Private Function Identity(o As ComponentOccurrence) As String
+        If o Is Nothing OrElse o.Suppressed Then Throw New Exception("The occurrence is missing or suppressed.")
+        ' Only direct occurrences of the captured active assembly are accepted.
+        Dim found As Boolean = False
+        For Each candidate As ComponentOccurrence In asm.ComponentDefinition.Occurrences
+            If candidate Is o Then found = True : Exit For
+        Next
+        If Not found Then Throw New Exception("Select a direct occurrence in the active assembly. Nested occurrences and proxies are unsupported.")
+        Dim d As Document = o.Definition.Document
+        If d.DocumentType <> DocumentTypeEnum.kPartDocumentObject AndAlso d.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then Throw New Exception("Select an IPT or IAM component.")
+        If String.IsNullOrEmpty(d.FullFileName) Then Throw New Exception("Save the component before selecting it.")
+        Return d.InternalName & "|" & d.FullDocumentName.ToUpperInvariant()
+    End Function
+
+    Protected Overrides Sub OnShown(e As EventArgs)
+        MyBase.OnShown(e)
+        Try
+            documentEvents = app.ApplicationEvents
+            AddHandler documentEvents.OnDeactivateDocument, AddressOf DocumentDeactivated
+            Pick(1)
+        Catch ex As Exception
+            prompt.Text = ex.Message
+            picker1.Enabled = False
+            picker2.Enabled = False
+        End Try
+    End Sub
+
+    Private Sub SelectSource(sender As Object, e As EventArgs)
+        If Not pending Then Pick(1)
+    End Sub
+
+    Private Sub SelectTarget(sender As Object, e As EventArgs)
+        If Not pending Then Pick(2)
+    End Sub
+
+    Private Sub Pick(field As Integer)
+        If Not app.ActiveDocument Is asm Then
+            prompt.Text = "Activate the original assembly."
+            Return
+        End If
+        Try
+            pending = False
+            activeField = field
+            If interaction Is Nothing Then
+                interaction = app.CommandManager.CreateInteractionEvents()
+                interaction.InteractionDisabled = False
+                selector = interaction.SelectEvents
+                selector.AddSelectionFilter(SelectionFilterEnum.kAssemblyOccurrenceFilter)
+                selector.SingleSelectEnabled = True
+                selector.WindowSelectEnabled = False
+                AddHandler selector.OnSelect, AddressOf Selected
+                AddHandler selector.OnPreSelect, AddressOf Preselected
+                AddHandler interaction.OnTerminate, AddressOf Terminated
+                started = True
+                interaction.Start()
+            Else
+                selector.ResetSelections()
+            End If
+            If interaction IsNot Nothing Then
+                prompt.Text = If(field = 1, "Select the component to replace", "Select the replacement component")
+                interaction.StatusBarText = prompt.Text
+            End If
+        Catch ex As Exception
+            If StopPicking() Then prompt.Text = "Could not start selection: " & ex.Message
+        End Try
+        RefreshState()
+    End Sub
+
+    Private Function Candidate(entity As Object, field As Integer) As String
+        If Not app.ActiveDocument Is asm Then Throw New Exception("The active document has changed.")
+        If TypeOf entity Is ComponentOccurrenceProxy Then Throw New Exception("Nested components cannot be selected.")
+        Dim occurrence As ComponentOccurrence = TryCast(entity, ComponentOccurrence)
+        If occurrence Is Nothing Then Throw New Exception("Select a component.")
+        Dim key As String = Identity(occurrence)
+        Dim other As ComponentOccurrence = If(field = 1, target, source)
+        If other IsNot Nothing Then CheckDifferentComponents(occurrence, other)
+        If field = 2 Then
+            Dim doc As Document = occurrence.Definition.Document
+            If Not String.Equals(doc.FullDocumentName, doc.FullFileName, StringComparison.OrdinalIgnoreCase) Then
+                Throw New Exception("Select a replacement component that references a standalone file.")
+            End If
+        End If
+        Return key
+    End Function
+
+    Private Sub Preselected(ByRef entity As Object, ByRef highlight As Boolean, ByRef related As ObjectCollection,
+                            device As SelectionDeviceEnum, modelPosition As Inventor.Point,
+                            viewPosition As Point2d, selectedView As Inventor.View)
+        If activeField = 0 OrElse pending OrElse stopping Then
+            highlight = False
+            Return
+        End If
+        Try
+            Candidate(entity, activeField)
+        Catch
+            highlight = False
+        End Try
+    End Sub
+
+    Private Sub Selected(entities As ObjectsEnumerator, device As SelectionDeviceEnum, modelPosition As Inventor.Point,
+                         viewPosition As Point2d, selectedView As Inventor.View)
+        If activeField = 0 OrElse pending OrElse stopping Then Return
+        Dim field As Integer = activeField
+        Dim session As InteractionEvents = interaction
+        pending = True
+        Dim accepted As Boolean = False
+        Try
+            If entities.Count <> 1 Then Throw New Exception("Select exactly one component.")
+            Dim entity As Object = entities.Item(1)
+            Dim key As String = Candidate(entity, field)
+            Dim occurrence As ComponentOccurrence = CType(entity, ComponentOccurrence)
+            Dim occurrenceName As String = occurrence.Name
+            If field = 1 Then
+                source = occurrence
+                sourceIdentity = key
+                sourceName.Text = "Component to replace: " & occurrenceName
+            Else
+                target = occurrence
+                targetIdentity = key
+                targetName.Text = "Replacement component: " & occurrenceName
+            End If
+            accepted = True
+        Catch ex As Exception
+            prompt.Text = ex.Message
+        End Try
+
+        ' Reset or stop selection outside Inventor's OnSelect callback.
+        BeginInvoke(New MethodInvoker(
+            Sub()
+                If Not pending OrElse Not interaction Is session Then Return
+                If accepted AndAlso field = 2 Then
+                    If StopPicking() Then prompt.Text = "Choose an action or change the selection."
+                ElseIf accepted Then
+                    Pick(2)
+                Else
+                    Dim reason As String = prompt.Text
+                    Pick(field)
+                    If interaction Is session Then prompt.Text = reason
+                End If
+                RefreshState()
+            End Sub))
+        RefreshState()
+    End Sub
+
+    Private Sub DocumentDeactivated(doc As Document, timing As EventTimingEnum, context As NameValueMap,
+                                    ByRef handling As HandlingCodeEnum)
+        If timing <> EventTimingEnum.kAfter OrElse Not doc Is asm Then Return
+        Dim stopped As Boolean = StopPicking()
+        source = Nothing
+        sourceIdentity = Nothing
+        target = Nothing
+        targetIdentity = Nothing
+        If stopped Then prompt.Text = "Activate the original assembly, then click 1 or 2."
+        RefreshState()
+    End Sub
+
+    Private Function StopPicking() As Boolean
+        If interaction Is Nothing Then Return True
+        stopping = True
+        Try
+            If started Then interaction.Stop()
+            DetachSelection()
+            Return True
+        Catch ex As Exception
+            prompt.Text = "Could not stop selection: " & ex.Message
+            Return False
+        Finally
+            stopping = False
+        End Try
+    End Function
+
+    Private Sub Terminated()
+        If stopping Then Return
+        DetachSelection()
+        prompt.Text = "Selection ended. Click 1 or 2 to continue."
+        RefreshState()
+    End Sub
+
+    Private Sub DetachSelection()
+        activeField = 0
+        pending = False
+        started = False
+        If selector IsNot Nothing Then
+            RemoveHandler selector.OnSelect, AddressOf Selected
+            RemoveHandler selector.OnPreSelect, AddressOf Preselected
+            selector = Nothing
+        End If
+        If interaction IsNot Nothing Then
+            RemoveHandler interaction.OnTerminate, AddressOf Terminated
+            interaction = Nothing
+        End If
+    End Sub
+
+    Protected Overrides Function ProcessCmdKey(ByRef msg As System.Windows.Forms.Message, keyData As Keys) As Boolean
+        If keyData = Keys.Escape AndAlso interaction IsNot Nothing Then
+            If StopPicking() Then prompt.Text = "Selection canceled. Click 1 or 2 to continue."
+            RefreshState()
+            Return True
+        End If
+        Return MyBase.ProcessCmdKey(msg, keyData)
+    End Function
+
+    Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        MyBase.OnFormClosing(e)
+        If Not e.Cancel AndAlso Not StopPicking() Then e.Cancel = True
+    End Sub
+
+    Protected Overrides Sub OnFormClosed(e As FormClosedEventArgs)
+        If documentEvents IsNot Nothing Then
+            RemoveHandler documentEvents.OnDeactivateDocument, AddressOf DocumentDeactivated
+            documentEvents = Nothing
+        End If
+        source = Nothing
+        target = Nothing
+        asm = Nothing
+        app = Nothing
+        occurrenceToolTip.Dispose()
+        MyBase.OnFormClosed(e)
+    End Sub
+
+    Private Sub CheckDifferentComponents(first As ComponentOccurrence, second As ComponentOccurrence)
+        Dim firstPath As String = System.IO.Path.GetFullPath(first.Definition.Document.FullFileName)
+        Dim secondPath As String = System.IO.Path.GetFullPath(second.Definition.Document.FullFileName)
+        If first Is second OrElse String.Equals(firstPath, secondPath, StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception("The selected components must reference different files.")
+        End If
+    End Sub
+
+    Private Sub RefreshState()
+        If source Is Nothing Then sourceName.Text = "Component to replace: Not selected"
+        If target Is Nothing Then targetName.Text = "Replacement component: Not selected"
+        occurrenceToolTip.SetToolTip(sourceName, If(source Is Nothing, Nothing, sourceName.Text))
+        occurrenceToolTip.SetToolTip(targetName, If(target Is Nothing, Nothing, targetName.Text))
+        picker1.Text = If(activeField = 1, "[1]", "1")
+        picker2.Text = If(activeField = 2, "[2]", "2")
+        Dim valid As Boolean = False
+        If Not pending AndAlso source IsNot Nothing AndAlso target IsNot Nothing Then
+            Try
+                ValidateReplacement()
+                valid = True
+            Catch
+                ' The model may have changed since selection.
+            End Try
+        End If
+        okButton.Enabled = valid
+        applyButton.Enabled = valid
+    End Sub
+
+    Protected Overrides Sub OnActivated(e As EventArgs)
+        MyBase.OnActivated(e)
+        RefreshState()
+    End Sub
+
+    Private Function ValidateReplacement() As String
+        If Not app.ActiveDocument Is asm Then Throw New Exception("The active document has changed.")
+        If source Is Nothing OrElse target Is Nothing Then Throw New Exception("Select both components.")
+        If Identity(source) <> sourceIdentity Then Throw New Exception("The component to replace has changed. Select it again.")
+        If Identity(target) <> targetIdentity Then Throw New Exception("The replacement component has changed. Select it again.")
+        CheckDifferentComponents(source, target)
+
+        Dim targetPath As String = target.Definition.Document.FullFileName
+        If Not System.IO.File.Exists(targetPath) Then Throw New Exception("The replacement component file is unavailable.")
+        Dim extension As String = System.IO.Path.GetExtension(targetPath).ToLowerInvariant()
+        If extension <> ".ipt" AndAlso extension <> ".iam" Then Throw New Exception("The replacement component must be an IPT or IAM file.")
+        If Not String.IsNullOrEmpty(asm.FullFileName) AndAlso
+            String.Equals(System.IO.Path.GetFullPath(targetPath), System.IO.Path.GetFullPath(asm.FullFileName), StringComparison.OrdinalIgnoreCase) Then
+            Throw New Exception("The assembly cannot reference itself.")
+        End If
+        Return targetPath
+    End Function
+
+    Private Class JointReference
+        Public Joint As AssemblyJoint
+        Public Key As String
+        Public Name As String
+        Public WasSuppressed As Boolean
+
+        Public Sub New(value As AssemblyJoint)
+            Joint = value
+            Name = "(name unavailable)"
+            Try
+                Name = value.Name
+            Catch
+                ' The reference may still support other reads.
+            End Try
+            Try
+                Dim bytes() As Byte = Nothing
+                value.GetReferenceKey(bytes)
+                If bytes IsNot Nothing AndAlso bytes.Length > 0 Then Key = Convert.ToBase64String(bytes)
+            Catch
+                ' Fall back to COM object identity when a key is unavailable.
+            End Try
+        End Sub
+    End Class
+
+    Private Function ContainsJoint(joints As List(Of JointReference), candidate As JointReference) As Boolean
+        For Each entry As JointReference In joints
+            If entry.Joint Is candidate.Joint OrElse
+                (entry.Key IsNot Nothing AndAlso String.Equals(entry.Key, candidate.Key, StringComparison.Ordinal)) Then Return True
+        Next
+        Return False
+    End Function
+
+    Private Function CollectJoints(occurrence As ComponentOccurrence, phase As String,
+                                   joints As List(Of JointReference), warnings As List(Of String)) As Boolean
+        Dim complete As Boolean = True
+        Try
+            Dim collection As AssemblyJointsEnumerator = occurrence.Joints
+            For index As Integer = 1 To collection.Count
+                Try
+                    Dim joint As AssemblyJoint = collection.Item(index)
+                    If joint Is Nothing Then Throw New InvalidOperationException()
+                    Dim entry As New JointReference(joint)
+                    If phase = "before" Then
+                        Try
+                            entry.WasSuppressed = joint.Suppressed
+                        Catch
+                            ' Keep an unreadable reference as a candidate for verification.
+                        End Try
+                    End If
+                    If Not ContainsJoint(joints, entry) Then joints.Add(entry)
+                Catch
+                    warnings.Add("Joint verification unavailable: could not read associated joint #" & index.ToString() & " " & phase & " replacement.")
+                    complete = False
+                End Try
+            Next
+        Catch
+            warnings.Add("Joint verification unavailable: could not enumerate associated joints " & phase & " replacement.")
+            complete = False
+        End Try
+        Return complete
+    End Function
+
+    Private Sub VerifyJoints(before As List(Of JointReference), warnings As List(Of String))
+        Dim current As New List(Of JointReference)
+        Dim complete As Boolean = CollectJoints(source, "after", current, warnings)
+        For Each entry As JointReference In current
+            Try
+                If entry.Joint.Suppressed Then Continue For
+                Dim health As HealthStatusEnum = entry.Joint.HealthStatus
+                Select Case health
+                    Case HealthStatusEnum.kUpToDateHealth
+                        Continue For
+                    Case HealthStatusEnum.kDriverLostHealth, HealthStatusEnum.kCannotComputeHealth,
+                         HealthStatusEnum.kInErrorHealth, HealthStatusEnum.kInconsistentHealth,
+                         HealthStatusEnum.kInvalidLimitsHealth
+                        warnings.Add("Joint: " & entry.Name & " - " & health.ToString())
+                    Case Else
+                        warnings.Add("Joint verification unavailable: " & entry.Name & " - " & health.ToString())
+                End Select
+            Catch
+                warnings.Add("Joint verification unavailable: could not read the state of " & entry.Name & ".")
+            End Try
+        Next
+
+        If Not complete Then Return
+        For Each entry As JointReference In before
+            If Not entry.WasSuppressed AndAlso Not ContainsJoint(current, entry) Then
+                warnings.Add("Joint verification unavailable: " & entry.Name & " is no longer listed for the replaced occurrence.")
+            End If
+        Next
+    End Sub
+
+    Private Function ExecuteReplacement() As Boolean
+        Dim attempted As Boolean = False
+        Dim replaced As Boolean = False
+        Dim confirmedWithRelationshipWarning As Boolean = False
+        Try
+            Dim targetPath As String = ValidateReplacement()
+            Dim before As Matrix = source.Transformation.Copy()
+            Dim constraints As New List(Of AssemblyConstraint)
+            For Each constraint As AssemblyConstraint In source.Constraints
+                If Not constraint.Suppressed Then constraints.Add(constraint)
+            Next
+
+            Dim jointWarnings As New List(Of String)
+            Dim beforeJoints As New List(Of JointReference)
+            CollectJoints(source, "before", beforeJoints, jointWarnings)
+
+            attempted = True
+            source.Replace(targetPath, False)
+            replaced = True
+            asm.Update()
+
+            If Not String.Equals(source.Definition.Document.FullFileName, targetPath, StringComparison.OrdinalIgnoreCase) Then
+                Throw New Exception("The updated reference does not match the replacement component file.")
+            End If
+
+            Dim warnings As New List(Of String)
+            For Each constraint As AssemblyConstraint In constraints
+                Try
+                    If constraint.HealthStatus <> HealthStatusEnum.kUpToDateHealth Then
+                        warnings.Add("Constraint: " & constraint.Name & " / " & constraint.HealthStatus.ToString())
+                    End If
+                Catch
+                    warnings.Add("An existing constraint could not be read after replacement.")
+                End Try
+            Next
+
+            Dim after As Matrix = source.Transformation
+            Dim moved As Boolean = False
+            For row As Integer = 1 To 4
+                For column As Integer = 1 To 4
+                    If Math.Abs(before.Cell(row, column) - after.Cell(row, column)) > 0.000001 Then moved = True
+                Next
+            Next
+            VerifyJoints(beforeJoints, jointWarnings)
+            warnings.AddRange(jointWarnings)
+            Dim hasRelationshipWarnings As Boolean = warnings.Count > 0
+            If moved Then warnings.Add("The original transform changed.")
+            If warnings.Count > 0 Then
+                confirmedWithRelationshipWarning = hasRelationshipWarnings
+                Throw New Exception(String.Join(vbCrLf, warnings.ToArray()))
+            End If
+
+            target = Nothing
+            targetIdentity = Nothing
+        Catch ex As Exception
+            Dim message As String = "Could not prepare the replacement."
+            If attempted Then message = "Replacement failed. Check whether the assembly changed."
+            If replaced Then message = "The component was replaced, but the update or verification failed. Check the assembly."
+            MessageBox.Show(Me, message & vbCrLf & vbCrLf & ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error)
+            If confirmedWithRelationshipWarning Then
+                target = Nothing
+                targetIdentity = Nothing
+            End If
+            Return confirmedWithRelationshipWarning
+        Finally
+            If attempted Then
+                source = Nothing
+                sourceIdentity = Nothing
+            End If
+            RefreshState()
+        End Try
+
+        Return True
+    End Function
+
+    Private Sub ExecuteOK(sender As Object, e As EventArgs)
+        If Not StopPicking() Then Return
+        If ExecuteReplacement() Then
+            Close()
+        Else
+            prompt.Text = "Click 1 or 2 to continue."
+        End If
+    End Sub
+    Private Sub ExecuteApply(sender As Object, e As EventArgs)
+        If Not StopPicking() Then Return
+        If ExecuteReplacement() Then
+            Pick(1)
+        Else
+            prompt.Text = "Click 1 or 2 to continue."
+        End If
+    End Sub
+    Private Sub CloseWindow(sender As Object, e As EventArgs)
+        Close()
+    End Sub
+End Class

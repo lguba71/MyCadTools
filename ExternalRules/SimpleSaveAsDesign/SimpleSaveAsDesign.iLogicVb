@@ -1,0 +1,234 @@
+' ============================================================
+' SimpleSaveAsDesign.iLogicVb
+'
+' Application:
+'   SimpleSaveAsDesign
+'
+' Version:
+'   v1.0.0
+'
+' Author:
+'   Lajos Guba
+'
+' Completion Date:
+'   2026-11-25
+'
+' Platform:
+'   Autodesk Inventor 2016 – external iLogic rule
+'
+' Purpose:
+'   Copy the active IAM and its matching Inventor drawing to
+'   the active IPJ folder, and redirect the copied drawing.
+'
+' Scope v1.0.0:
+'   - Saved active assembly and editable project-based name
+'   - Same-name IDW or DWG, with IDW taking precedence
+'   - Shared component files and unchanged source documents
+' ============================================================
+Sub Main()
+    Const title As String = "SimpleSaveAsDesign"
+    Dim assembly As AssemblyDocument = TryCast(ThisApplication.ActiveDocument, AssemblyDocument)
+    If assembly Is Nothing Then
+        MsgBox("Nyiss meg egy mentett .iam összeállítást.", vbExclamation, title)
+        Exit Sub
+    End If
+
+    Dim newModel As String = ""
+    Dim newDrawing As String = ""
+    Dim modelCopied As Boolean = False
+    Dim drawingCopied As Boolean = False
+    Dim stagingFolder As String = ""
+    Dim stagedModel As String = ""
+    Dim stagedDrawing As String = ""
+    Dim cleanupIssues As String = ""
+
+    Try
+        Dim oldModel As String = assembly.FullFileName
+        If Not String.Equals(System.IO.Path.GetExtension(oldModel), ".iam", StringComparison.OrdinalIgnoreCase) OrElse _
+           Not System.IO.File.Exists(oldModel) Then
+            Throw New InvalidOperationException("Az aktív összeállításnak mentett .iam fájlnak kell lennie.")
+        End If
+
+        Dim project As DesignProject = ThisApplication.DesignProjectManager.ActiveDesignProject
+        If project Is Nothing Then
+            Throw New InvalidOperationException("Nincs aktív Inventor-projekt.")
+        End If
+
+        Dim projectFile As String = project.FullFileName
+        If Not String.Equals(System.IO.Path.GetExtension(projectFile), ".ipj", StringComparison.OrdinalIgnoreCase) OrElse _
+           Not System.IO.File.Exists(projectFile) Then
+            Throw New InvalidOperationException("Az aktív projekthez nem található mentett .ipj fájl.")
+        End If
+
+        Dim targetFolder As String = System.IO.Path.GetDirectoryName(projectFile)
+        Dim oldDrawing As String = FindDrawing(System.IO.Path.GetDirectoryName(oldModel), _
+                                               System.IO.Path.GetFileNameWithoutExtension(oldModel))
+        If oldDrawing = "" Then
+            If MsgBox("Az összeállítás mellett nincs azonos alapnevű .idw vagy .dwg rajz." & vbCrLf & _
+                      "Folytatod az összeállítás másolását rajz nélkül?", _
+                      vbYesNo Or vbExclamation Or vbDefaultButton2, title) <> vbYes Then Exit Sub
+        End If
+
+        Dim enteredName As String = InputBox("Add meg az új fájlnevet. Célmappa:" & vbCrLf & targetFolder, _
+                                             title, System.IO.Path.GetFileNameWithoutExtension(projectFile)).Trim()
+        If enteredName = "" Then Exit Sub
+        If HasInvalidFileNameChars(enteredName) Then
+            Throw New ArgumentException("Adj meg érvényes fájlnevet, mappa vagy elérési út nélkül.")
+        End If
+
+        Dim baseName As String = CleanBaseName(enteredName)
+        If baseName = "" OrElse baseName.EndsWith(".", StringComparison.Ordinal) Then
+            Throw New ArgumentException("Adj meg érvényes fájlnevet. Az alapnév nem végződhet pontra.")
+        End If
+
+        newModel = System.IO.Path.Combine(targetFolder, baseName & ".iam")
+        CheckDestination(oldModel, newModel)
+        If oldDrawing <> "" Then
+            newDrawing = System.IO.Path.Combine(targetFolder, baseName & System.IO.Path.GetExtension(oldDrawing))
+            CheckDestination(oldDrawing, newDrawing)
+        End If
+
+        ' A failed writer may leave a partial file. Run it only in our own folder.
+        stagingFolder = CreateStagingFolder(targetFolder)
+        stagedModel = System.IO.Path.Combine(stagingFolder, System.IO.Path.GetFileName(newModel))
+        assembly.SaveAs(stagedModel, True)
+        If oldDrawing <> "" Then
+            stagedDrawing = System.IO.Path.Combine(stagingFolder, System.IO.Path.GetFileName(newDrawing))
+            System.IO.File.Copy(oldDrawing, stagedDrawing, False)
+            Dim attributes As System.IO.FileAttributes = System.IO.File.GetAttributes(stagedDrawing)
+            If (attributes And System.IO.FileAttributes.ReadOnly) <> 0 Then
+                System.IO.File.SetAttributes(stagedDrawing, attributes And Not System.IO.FileAttributes.ReadOnly)
+            End If
+        End If
+
+        ' File.Move refuses an existing destination, even after the preflight.
+        System.IO.File.Move(stagedModel, newModel)
+        modelCopied = True
+        If oldDrawing <> "" Then
+            System.IO.File.Move(stagedDrawing, newDrawing)
+            drawingCopied = True
+            ReplaceModelReferenceInDrawing(newDrawing, oldModel, newModel)
+        End If
+    Catch ex As Exception
+        If drawingCopied Then RemoveCopy(newDrawing, cleanupIssues)
+        If modelCopied Then RemoveCopy(newModel, cleanupIssues)
+        RemoveStaging(stagingFolder, stagedModel, stagedDrawing, cleanupIssues)
+        Dim failure As String = "A másolás nem sikerült." & vbCrLf & ex.Message
+        If cleanupIssues <> "" Then failure &= vbCrLf & vbCrLf & "Takarítási hiba:" & cleanupIssues
+        MsgBox(failure, vbCritical, title)
+        Exit Sub
+    End Try
+
+    RemoveStaging(stagingFolder, stagedModel, stagedDrawing, cleanupIssues)
+    If cleanupIssues <> "" Then
+        MsgBox("A másolás elkészült, de takarítási hiba történt:" & cleanupIssues, vbExclamation, title)
+    End If
+
+    Dim result As String = "Új összeállítás: " & newModel
+    If drawingCopied Then
+        result &= vbCrLf & "Új rajz: " & newDrawing
+    Else
+        result &= vbCrLf & "Rajz nem készült."
+    End If
+    MsgBox(result, vbInformation, title)
+End Sub
+
+Function FindDrawing(ByVal folder As String, ByVal baseName As String) As String
+    Dim idwPath As String = System.IO.Path.Combine(folder, baseName & ".idw")
+    Dim dwgPath As String = System.IO.Path.Combine(folder, baseName & ".dwg")
+    If System.IO.File.Exists(idwPath) Then Return idwPath
+    If System.IO.File.Exists(dwgPath) Then Return dwgPath
+    Return ""
+End Function
+
+Sub ReplaceModelReferenceInDrawing(ByVal drawingPath As String, ByVal oldModel As String, ByVal newModel As String)
+    Dim openedDocument As Document = ThisApplication.Documents.Open(drawingPath, False)
+    Dim operationError As Exception = Nothing
+    Try
+        Dim drawing As DrawingDocument = TryCast(openedDocument, DrawingDocument)
+        If drawing Is Nothing Then
+            Throw New InvalidOperationException("A másolt fájl nem Inventor-rajz: " & drawingPath)
+        End If
+
+        Dim replacedCount As Integer = 0
+        For Each descriptor As FileDescriptor In drawing.File.ReferencedFileDescriptors
+            If SamePath(descriptor.FullFileName, oldModel) Then
+                descriptor.ReplaceReference(newModel)
+                replacedCount += 1
+            End If
+        Next
+        If replacedCount = 0 Then
+            Throw New InvalidOperationException("A rajzban nincs az eredeti összeállításra mutató referencia: " & oldModel)
+        End If
+
+        drawing.Update()
+        drawing.Save2(False)
+    Catch ex As Exception
+        operationError = ex
+        Throw
+    Finally
+        Try
+            openedDocument.Close(True)
+        Catch closeError As Exception
+            If operationError Is Nothing Then Throw
+            Throw New InvalidOperationException(operationError.Message & vbCrLf & _
+                "A rajzmásolat lezárása sem sikerült: " & closeError.Message, operationError)
+        End Try
+    End Try
+End Sub
+
+Function CleanBaseName(ByVal name As String) As String
+    Select Case System.IO.Path.GetExtension(name).ToLowerInvariant()
+        Case ".ipt", ".iam", ".idw", ".dwg"
+            Return System.IO.Path.GetFileNameWithoutExtension(name).Trim()
+    End Select
+    Return name
+End Function
+
+Function HasInvalidFileNameChars(ByVal name As String) As Boolean
+    Return name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0
+End Function
+
+Function SamePath(ByVal firstPath As String, ByVal secondPath As String) As Boolean
+    Try
+        Return String.Equals(System.IO.Path.GetFullPath(firstPath), System.IO.Path.GetFullPath(secondPath), _
+                             StringComparison.OrdinalIgnoreCase)
+    Catch ex As ArgumentException
+        Return String.Equals(firstPath, secondPath, StringComparison.OrdinalIgnoreCase)
+    End Try
+End Function
+
+Sub CheckDestination(ByVal source As String, ByVal destination As String)
+    If SamePath(source, destination) Then
+        Throw New InvalidOperationException("A célútvonal azonos a forráséval: " & destination)
+    End If
+    If System.IO.File.Exists(destination) OrElse System.IO.Directory.Exists(destination) Then
+        Throw New System.IO.IOException("A célútvonal már foglalt: " & destination)
+    End If
+End Sub
+
+Function CreateStagingFolder(ByVal targetFolder As String) As String
+    Dim path As String = System.IO.Path.Combine(targetFolder, ".SimpleSaveAsDesign-" & Guid.NewGuid().ToString("N"))
+    CheckDestination("", path)
+    System.IO.Directory.CreateDirectory(path)
+    Return path
+End Function
+
+Sub RemoveStaging(ByVal folder As String, ByVal model As String, ByVal drawing As String, ByRef cleanupIssues As String)
+    If folder = "" Then Exit Sub
+    If drawing <> "" Then RemoveCopy(drawing, cleanupIssues)
+    If model <> "" Then RemoveCopy(model, cleanupIssues)
+    Try
+        System.IO.Directory.Delete(folder, False)
+    Catch ex As Exception
+        cleanupIssues &= vbCrLf & "Az ideiglenes mappa törlése nem sikerült: " & folder & vbCrLf & ex.Message
+    End Try
+End Sub
+
+Sub RemoveCopy(ByVal path As String, ByRef cleanupIssues As String)
+    Try
+        System.IO.File.Delete(path)
+    Catch ex As Exception
+        cleanupIssues &= vbCrLf & "A másolat törlése nem sikerült: " & path & vbCrLf & ex.Message
+    End Try
+End Sub

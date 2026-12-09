@@ -1,0 +1,1095 @@
+' ============================================================
+' InterferenceInspector.iLogicVb
+'
+' Version:
+'   v1.1
+'
+' Purpose:
+'   Run Inventor built-in AnalyzeInterference and show every
+'   interference result as a separate row in a custom window.
+'
+' Scope v1.1:
+'   - Active assembly only
+'   - Run AnalyzeInterference
+'   - Show simple interference result list
+'   - Row selection shows Component A red and Component B blue
+'   - Show overlap switches to green overlap only; button becomes Show components
+'   - Show components restores the red/blue component pair
+'   - Selecting another row always returns to component mode
+'   - Stored TransientBRep body copies support stable repeated overlap display
+'   - Modeless window with compact FREE result layout
+'   - Initial position near the upper-left of the active Inventor view
+'   - CenterScreen fallback if view-position lookup fails
+'
+' Not included yet:
+'   - CSV/TXT export
+'   - filtering
+'   - grouped summary view
+' ============================================================
+
+AddReference "System.Drawing.dll"
+
+Imports Inventor
+Imports System.Collections.Generic
+
+Sub Main()
+
+    Try
+        Dim invApp As Inventor.Application = ThisApplication
+
+        If invApp.ActiveDocument Is Nothing Then
+            System.Windows.Forms.MessageBox.Show( _
+                "No active document.", _
+                "Interference Inspector" _
+            )
+            Exit Sub
+        End If
+
+        If invApp.ActiveDocument.DocumentType <> DocumentTypeEnum.kAssemblyDocumentObject Then
+            System.Windows.Forms.MessageBox.Show( _
+                "This tool must be run from an assembly document (.iam).", _
+                "Interference Inspector" _
+            )
+            Exit Sub
+        End If
+
+        Dim asmDoc As AssemblyDocument = CType(invApp.ActiveDocument, AssemblyDocument)
+        Dim asmDef As AssemblyComponentDefinition = asmDoc.ComponentDefinition
+
+        Dim occSet As ObjectCollection = invApp.TransientObjects.CreateObjectCollection()
+
+        For Each occ As ComponentOccurrence In asmDef.Occurrences
+            If IsOccurrenceUsable(occ) Then
+                occSet.Add(occ)
+            End If
+        Next
+
+        If occSet.Count < 2 Then
+            System.Windows.Forms.MessageBox.Show( _
+                "Not enough usable top-level occurrences for interference analysis." & vbCrLf & _
+                "Usable occurrence count: " & occSet.Count.ToString(), _
+                "Interference Inspector" _
+            )
+            Exit Sub
+        End If
+
+        Dim results As InterferenceResults = asmDef.AnalyzeInterference(occSet)
+
+        Dim rows As New List(Of InterferenceRow)()
+
+        For i As Integer = 1 To results.Count
+
+            Dim result As InterferenceResult = results.Item(i)
+
+            Dim occA As ComponentOccurrence = result.OccurrenceOne
+            Dim occB As ComponentOccurrence = result.OccurrenceTwo
+
+            Dim row As New InterferenceRow()
+
+            row.IndexText = i.ToString()
+            row.DocumentA = SafeOccurrenceDocumentName(occA)
+            row.OccurrenceNameA = SafeOccurrenceName(occA)
+            row.OccurrencePathA = SafeOccurrencePathByParentChain(occA)
+            row.DocumentB = SafeOccurrenceDocumentName(occB)
+            row.OccurrenceNameB = SafeOccurrenceName(occB)
+            row.OccurrencePathB = SafeOccurrencePathByParentChain(occB)
+            row.VolumeRawText = FormatDoubleInvariant(SafeInterferenceVolume(result))
+            row.DocumentPair = MakeUnorderedPairKey(row.DocumentA, row.DocumentB)
+            row.OccurrenceA = occA
+            row.OccurrenceB = occB
+			row.Result = result
+
+            Try
+                If Not result.InterferenceBody Is Nothing Then
+                    row.InterferenceBodyCopy = invApp.TransientBRep.Copy(result.InterferenceBody)
+                End If
+            Catch
+                row.InterferenceBodyCopy = Nothing
+            End Try
+
+            rows.Add(row)
+
+        Next
+
+        ShowResultForm( _
+            invApp, _
+            asmDoc, _
+            SafeDocumentDisplayName(asmDoc), _
+            occSet.Count, _
+            results.Count, _
+            rows _
+        )
+
+    Catch ex As Exception
+        System.Windows.Forms.MessageBox.Show( _
+            "Interference Inspector failed." & vbCrLf & vbCrLf & _
+            "Error:" & vbCrLf & _
+            ex.Message, _
+            "Interference Inspector" _
+        )
+    End Try
+
+End Sub
+
+
+Function IsOccurrenceUsable(ByVal occ As ComponentOccurrence) As Boolean
+
+    If occ Is Nothing Then
+        Return False
+    End If
+
+    Try
+        If occ.Suppressed Then
+            Return False
+        End If
+    Catch
+        Return False
+    End Try
+
+    Return True
+
+End Function
+
+
+Sub ShowResultForm( _
+    ByVal invApp As Inventor.Application, _
+    ByVal asmDoc As AssemblyDocument, _
+    ByVal assemblyName As String, _
+    ByVal checkedOccurrenceCount As Integer, _
+    ByVal resultCount As Integer, _
+    ByVal rows As List(Of InterferenceRow) _
+)
+
+    Try
+        If Not InterferenceInspectorRuntime.CurrentForm Is Nothing Then
+            If Not InterferenceInspectorRuntime.CurrentForm.IsDisposed Then
+                InterferenceInspectorRuntime.CurrentForm.Close()
+            End If
+        End If
+    Catch
+        ' Ignore stale modeless form cleanup errors.
+    End Try
+
+    Dim form As New System.Windows.Forms.Form()
+    form.Text = "Interference Inspector v1.1"
+    form.Height = 430
+    form.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
+    Try
+        Dim viewTop As Integer
+        Dim viewLeft As Integer
+        Dim viewHeight As Integer
+        Dim viewWidth As Integer
+        invApp.ActiveView.GetWindowExtents(viewTop, viewLeft, viewHeight, viewWidth)
+        form.Location = New System.Drawing.Point(viewLeft + 8, viewTop + 8)
+        form.StartPosition = System.Windows.Forms.FormStartPosition.Manual
+    Catch
+        form.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
+    End Try
+    form.MinimizeBox = True
+    form.MaximizeBox = True
+
+    Dim topLabel As New System.Windows.Forms.Label()
+    topLabel.Dock = System.Windows.Forms.DockStyle.Top
+    topLabel.Height = 55
+    topLabel.Padding = New System.Windows.Forms.Padding(10, 8, 10, 4)
+    topLabel.Text = _
+        "Assembly: " & assemblyName & vbCrLf & _
+        "Checked occurrences: " & checkedOccurrenceCount.ToString() & _
+        "    Interference results: " & resultCount.ToString() & _
+        "    Display mode: simple interference list"
+
+    Dim listView As New System.Windows.Forms.ListView()
+    listView.Dock = System.Windows.Forms.DockStyle.Fill
+    listView.View = System.Windows.Forms.View.Details
+    listView.FullRowSelect = True
+    listView.GridLines = True
+    listView.MultiSelect = False
+    listView.HideSelection = False
+
+    Dim bottomPanel As New System.Windows.Forms.Panel()
+    bottomPanel.Dock = System.Windows.Forms.DockStyle.Bottom
+    bottomPanel.Height = 45
+    bottomPanel.Padding = New System.Windows.Forms.Padding(10, 6, 10, 6)
+
+    Dim closeButton As New System.Windows.Forms.Button()
+    closeButton.Text = "Close"
+    closeButton.Width = 100
+    closeButton.Height = 28
+    closeButton.Dock = System.Windows.Forms.DockStyle.Right
+
+    AddHandler closeButton.Click, AddressOf CloseButton_Click
+
+    Dim selectButton As New System.Windows.Forms.Button()
+    selectButton.Text = "Select pair"
+    selectButton.Width = 110
+    selectButton.Height = 28
+    selectButton.Dock = System.Windows.Forms.DockStyle.Right
+
+    Dim toggleButton As New System.Windows.Forms.Button()
+    toggleButton.Text = "Detailed view"
+    toggleButton.Width = 120
+    toggleButton.Height = 28
+    toggleButton.Dock = System.Windows.Forms.DockStyle.Right
+	
+	Dim overlapButton As New System.Windows.Forms.Button()
+	overlapButton.Text = "Show overlap"
+	overlapButton.Width = 115
+	overlapButton.Height = 28
+	overlapButton.Dock = System.Windows.Forms.DockStyle.Right
+
+    Dim context As New InterferenceUiContext()
+    context.Application = invApp
+    context.AssemblyDocument = asmDoc
+    context.ListViewControl = listView
+    context.ToggleButton = toggleButton
+    context.TopLabel = topLabel
+    context.Rows = rows
+    context.AssemblyName = assemblyName
+    context.CheckedOccurrenceCount = checkedOccurrenceCount
+    context.ResultCount = resultCount
+    context.IsDetailed = False
+	context.SuppressSelectionEvents = False
+	context.OverlapButton = overlapButton
+	context.IsOverlapShown = False
+	context.OverlapClientGraphics = Nothing
+	context.OverlapRowKey = ""
+	context.OverlapGraphicsSerial = 0
+
+    toggleButton.Tag = context
+    selectButton.Tag = context
+	overlapButton.Tag = context
+	listView.Tag = context
+
+    AddHandler toggleButton.Click, AddressOf ToggleButton_Click
+
+	AddHandler overlapButton.Click, AddressOf ShowOverlapButton_Click
+	AddHandler listView.SelectedIndexChanged, AddressOf ResultListView_SelectedIndexChanged
+
+	bottomPanel.Controls.Add(closeButton)
+	bottomPanel.Controls.Add(overlapButton)
+
+    form.Controls.Add(listView)
+    form.Controls.Add(bottomPanel)
+    form.Controls.Add(topLabel)
+
+    InterferenceInspectorRuntime.CurrentForm = form
+    InterferenceInspectorRuntime.CurrentContext = context
+
+    AddHandler form.FormClosed, AddressOf ResultForm_FormClosed
+
+    FillSimpleList(context)
+
+    Dim simpleColumnsWidth As Integer = 0
+    For Each column As System.Windows.Forms.ColumnHeader In listView.Columns
+        simpleColumnsWidth += column.Width
+    Next
+    form.ClientSize = New System.Drawing.Size( _
+        simpleColumnsWidth + System.Windows.Forms.SystemInformation.VerticalScrollBarWidth + _
+        2 * System.Windows.Forms.SystemInformation.Border3DSize.Width, _
+        form.ClientSize.Height)
+
+	Dim ownerWindow As New InventorWindowWrapper(New IntPtr(invApp.MainFrameHWND))
+
+	InterferenceInspectorRuntime.CurrentOwnerWindow = ownerWindow
+
+	form.Show(ownerWindow)
+	form.Activate()
+
+End Sub
+
+
+Sub ToggleButton_Click(ByVal sender As Object, ByVal e As EventArgs)
+
+    Try
+        Dim btn As System.Windows.Forms.Button = CType(sender, System.Windows.Forms.Button)
+        Dim context As InterferenceUiContext = CType(btn.Tag, InterferenceUiContext)
+
+        If context Is Nothing Then
+			Exit Sub
+		End If
+
+		ClearOverlapGraphics(context)
+
+        If context.IsDetailed Then
+            context.IsDetailed = False
+            FillSimpleList(context)
+        Else
+            context.IsDetailed = True
+            FillDetailedList(context)
+        End If
+
+    Catch ex As Exception
+        System.Windows.Forms.MessageBox.Show( _
+            "View toggle failed." & vbCrLf & vbCrLf & _
+            "Error:" & vbCrLf & _
+            ex.Message, _
+            "Interference Inspector" _
+        )
+    End Try
+
+End Sub
+
+
+Sub ShowComponentPair(ByVal context As InterferenceUiContext, ByVal row As InterferenceRow)
+
+    If context Is Nothing Or row Is Nothing Then
+        Exit Sub
+    End If
+
+    If row.OccurrenceA Is Nothing Or row.OccurrenceB Is Nothing Then
+        System.Windows.Forms.MessageBox.Show( _
+            "One or both occurrences are unavailable.", _
+            "Interference Inspector" _
+        )
+        Exit Sub
+    End If
+
+    context.AssemblyDocument.Activate()
+
+    context.AssemblyDocument.SelectSet.Clear()
+    context.AssemblyDocument.SelectSet.Select(row.OccurrenceA)
+    context.AssemblyDocument.SelectSet.Select(row.OccurrenceB)
+
+    ApplyPairHighlight(context, row)
+
+    context.TopLabel.Text = _
+        "Assembly: " & context.AssemblyName & vbCrLf & _
+        "Checked occurrences: " & context.CheckedOccurrenceCount.ToString() & _
+        "    Interference results: " & context.ResultCount.ToString() & _
+        "    Selected: " & row.OccurrenceNameA & " <-> " & row.OccurrenceNameB
+
+End Sub
+
+Sub ResultListView_SelectedIndexChanged(ByVal sender As Object, ByVal e As EventArgs)
+
+    Try
+        Dim listView As System.Windows.Forms.ListView = CType(sender, System.Windows.Forms.ListView)
+        Dim context As InterferenceUiContext = CType(listView.Tag, InterferenceUiContext)
+
+        If context Is Nothing Then
+            Exit Sub
+        End If
+
+        If context.SuppressSelectionEvents Then
+            Exit Sub
+        End If
+
+        If listView.SelectedItems.Count = 0 Then
+            Exit Sub
+        End If
+
+        Dim item As System.Windows.Forms.ListViewItem = listView.SelectedItems.Item(0)
+        Dim row As InterferenceRow = CType(item.Tag, InterferenceRow)
+
+        If row Is Nothing Then
+            Exit Sub
+        End If
+
+        ClearOverlapGraphics(context)
+		ShowComponentPair(context, row)
+
+    Catch
+        ' Do not show message boxes from selection-change events.
+    End Try
+
+End Sub
+
+Function GetSelectedInterferenceRow( _
+    ByVal context As InterferenceUiContext, _
+    ByVal showMessage As Boolean _
+) As InterferenceRow
+
+    Try
+        If context Is Nothing Then
+            Return Nothing
+        End If
+
+        Dim listView As System.Windows.Forms.ListView = context.ListViewControl
+
+        If listView Is Nothing Then
+            Return Nothing
+        End If
+
+        If listView.SelectedItems.Count = 0 Then
+            If showMessage Then
+                System.Windows.Forms.MessageBox.Show( _
+                    "Select one interference row first.", _
+                    "Interference Inspector" _
+                )
+            End If
+
+            Return Nothing
+        End If
+
+        Dim item As System.Windows.Forms.ListViewItem = listView.SelectedItems.Item(0)
+        Dim row As InterferenceRow = CType(item.Tag, InterferenceRow)
+
+        If row Is Nothing Then
+            If showMessage Then
+                System.Windows.Forms.MessageBox.Show( _
+                    "Selected row does not contain interference data.", _
+                    "Interference Inspector" _
+                )
+            End If
+
+            Return Nothing
+        End If
+
+        Return row
+
+    Catch ex As Exception
+
+        If showMessage Then
+            System.Windows.Forms.MessageBox.Show( _
+                "Could not read selected row." & vbCrLf & vbCrLf & _
+                "Error:" & vbCrLf & _
+                ex.Message, _
+                "Interference Inspector" _
+            )
+        End If
+
+        Return Nothing
+
+    End Try
+
+End Function
+
+Sub ShowOverlapButton_Click(ByVal sender As Object, ByVal e As EventArgs)
+
+    Try
+        Dim btn As System.Windows.Forms.Button = CType(sender, System.Windows.Forms.Button)
+        Dim context As InterferenceUiContext = CType(btn.Tag, InterferenceUiContext)
+
+        If context Is Nothing Then
+            Exit Sub
+        End If
+
+        Dim row As InterferenceRow = GetSelectedInterferenceRow(context, True)
+
+        If row Is Nothing Then
+            Exit Sub
+        End If
+
+        If context.IsOverlapShown Then
+            ClearOverlapGraphics(context)
+            ShowComponentPair(context, row)
+        Else
+            ShowOverlapForRow(context, row)
+
+            If context.IsOverlapShown Then
+                Try
+                    context.AssemblyDocument.SelectSet.Clear()
+                    ClearPairHighlight(context)
+                    btn.Text = "Show components"
+                    context.Application.ActiveView.Update()
+                Catch
+                    ClearOverlapGraphics(context)
+                    ShowComponentPair(context, row)
+                    Throw
+                End Try
+            End If
+        End If
+
+    Catch ex As Exception
+        System.Windows.Forms.MessageBox.Show( _
+            "Show overlap failed." & vbCrLf & vbCrLf & _
+            "Error:" & vbCrLf & _
+            ex.Message, _
+            "Interference Inspector" _
+        )
+    End Try
+
+End Sub
+
+Function RowVisualKey(ByVal row As InterferenceRow) As String
+
+    If row Is Nothing Then
+        Return ""
+    End If
+
+    Return row.IndexText & "|" & _
+           row.OccurrenceNameA & "|" & _
+           row.OccurrenceNameB & "|" & _
+           row.VolumeRawText
+
+End Function
+
+Function OverlapGraphicsClientId() As String
+
+    Return "InterferenceInspector_OverlapBody"
+
+End Function
+
+Sub ShowOverlapForRow(ByVal context As InterferenceUiContext, ByVal row As InterferenceRow)
+
+    If context Is Nothing Or row Is Nothing Then
+        Exit Sub
+    End If
+
+    Dim key As String = RowVisualKey(row)
+
+    If Not context.OverlapClientGraphics Is Nothing Then
+        If context.OverlapRowKey = key Then
+            Try
+                context.Application.ActiveView.Update()
+            Catch
+            End Try
+
+            Exit Sub
+        End If
+    End If
+
+    ClearOverlapGraphics(context)
+
+    Dim body As SurfaceBody = row.InterferenceBodyCopy
+
+    If body Is Nothing Then
+        System.Windows.Forms.MessageBox.Show( _
+            "A stable interference body copy is not available for this row.", _
+            "Interference Inspector" _
+        )
+        Exit Sub
+    End If
+
+    Try
+        Dim asmDef As AssemblyComponentDefinition = context.AssemblyDocument.ComponentDefinition
+        Dim graphicsCollection As ClientGraphicsCollection = asmDef.ClientGraphicsCollection
+
+        DeleteOverlapGraphicsByFixedId(context)
+
+		context.OverlapClientGraphics = graphicsCollection.Add(OverlapGraphicsClientId())
+
+        Dim node As GraphicsNode = context.OverlapClientGraphics.AddNode(1)
+
+        Dim surfaceGraphics As SurfaceGraphics = node.AddSurfaceGraphics(body)
+
+        surfaceGraphics.Color = context.Application.TransientObjects.CreateColor(0, 255, 0, 0.55)
+
+        Try
+            surfaceGraphics.DepthPriority = 10
+        Catch
+        End Try
+
+        Try
+            surfaceGraphics.BurnThrough = True
+        Catch
+        End Try
+
+        context.OverlapRowKey = key
+		context.IsOverlapShown = True
+
+		Try
+			If Not context.OverlapButton Is Nothing Then
+				context.OverlapButton.Text = "Show overlap"
+			End If
+		Catch
+		End Try
+
+        context.TopLabel.Text = _
+            "Assembly: " & context.AssemblyName & vbCrLf & _
+            "Checked occurrences: " & context.CheckedOccurrenceCount.ToString() & _
+            "    Interference results: " & context.ResultCount.ToString() & _
+            "    Overlap shown: " & row.OccurrenceNameA & " <-> " & row.OccurrenceNameB
+
+        Try
+            context.Application.ActiveView.Update()
+        Catch
+        End Try
+
+    Catch ex As Exception
+        ClearOverlapGraphics(context)
+
+        System.Windows.Forms.MessageBox.Show( _
+            "Overlap body graphics failed." & vbCrLf & vbCrLf & _
+            "Error:" & vbCrLf & _
+            ex.Message, _
+            "Interference Inspector" _
+        )
+    End Try
+
+End Sub
+
+Sub DeleteOverlapGraphicsByFixedId(ByVal context As InterferenceUiContext)
+
+    If context Is Nothing Then
+        Exit Sub
+    End If
+
+    Try
+        Dim asmDef As AssemblyComponentDefinition = context.AssemblyDocument.ComponentDefinition
+        Dim graphicsCollection As ClientGraphicsCollection = asmDef.ClientGraphicsCollection
+
+        Dim cg As ClientGraphics = Nothing
+
+        Try
+            cg = graphicsCollection.Item(OverlapGraphicsClientId())
+        Catch
+            cg = Nothing
+        End Try
+
+        If Not cg Is Nothing Then
+            cg.Delete()
+        End If
+
+    Catch
+        ' Fixed-ID graphics cleanup must not stop the tool.
+    End Try
+
+End Sub
+
+Sub ClearOverlapGraphics(ByVal context As InterferenceUiContext)
+
+    If context Is Nothing Then
+        Exit Sub
+    End If
+
+    Try
+        If Not context.OverlapClientGraphics Is Nothing Then
+            context.OverlapClientGraphics.Delete()
+        End If
+    Catch
+        ' Ignore stale graphics object cleanup errors.
+    End Try
+
+    context.OverlapClientGraphics = Nothing
+
+    DeleteOverlapGraphicsByFixedId(context)
+
+    context.OverlapRowKey = ""
+    context.IsOverlapShown = False
+
+    Try
+        If Not context.OverlapButton Is Nothing Then
+            context.OverlapButton.Text = "Show overlap"
+        End If
+    Catch
+    End Try
+
+    Try
+        context.Application.ActiveView.Update()
+    Catch
+    End Try
+
+End Sub
+
+Sub ApplyPairHighlight(ByVal context As InterferenceUiContext, ByVal row As InterferenceRow)
+
+    Try
+        ClearPairHighlight(context)
+
+        Dim transObj As TransientObjects = context.Application.TransientObjects
+
+        context.HighlightSetA = context.AssemblyDocument.CreateHighlightSet()
+        context.HighlightSetB = context.AssemblyDocument.CreateHighlightSet()
+
+        context.HighlightSetA.Color = transObj.CreateColor(255, 0, 0)
+        context.HighlightSetB.Color = transObj.CreateColor(0, 80, 255)
+
+        context.HighlightSetA.AddItem(row.OccurrenceA)
+        context.HighlightSetB.AddItem(row.OccurrenceB)
+
+        Try
+            context.Application.ActiveView.Update()
+        Catch
+            ' View update is helpful but not critical.
+        End Try
+
+    Catch ex As Exception
+        System.Windows.Forms.MessageBox.Show( _
+            "Highlight pair failed." & vbCrLf & vbCrLf & _
+            "Error:" & vbCrLf & _
+            ex.Message, _
+            "Interference Inspector" _
+        )
+    End Try
+
+End Sub
+
+
+Sub ClearPairHighlight(ByVal context As InterferenceUiContext)
+
+    If context Is Nothing Then
+        Exit Sub
+    End If
+
+    Try
+        If Not context.HighlightSetA Is Nothing Then
+            context.HighlightSetA.Clear()
+            context.HighlightSetA.Delete()
+            context.HighlightSetA = Nothing
+        End If
+    Catch
+        context.HighlightSetA = Nothing
+    End Try
+
+    Try
+        If Not context.HighlightSetB Is Nothing Then
+            context.HighlightSetB.Clear()
+            context.HighlightSetB.Delete()
+            context.HighlightSetB = Nothing
+        End If
+    Catch
+        context.HighlightSetB = Nothing
+    End Try
+
+End Sub
+
+Sub FillSimpleList(ByVal context As InterferenceUiContext)
+
+    Dim listView As System.Windows.Forms.ListView = context.ListViewControl
+	context.SuppressSelectionEvents = True
+
+    listView.BeginUpdate()
+    listView.Items.Clear()
+    listView.Columns.Clear()
+
+    listView.Columns.Add("#", 40)
+    listView.Columns.Add("Occurrence A", 190)
+    listView.Columns.Add("Occurrence B", 190)
+    listView.Columns.Add("VolumeRaw", 130)
+
+    If context.Rows.Count = 0 Then
+
+        Dim item As New System.Windows.Forms.ListViewItem("-")
+        item.SubItems.Add("No interference detected")
+        item.SubItems.Add("")
+        item.SubItems.Add("0")
+        listView.Items.Add(item)
+
+    Else
+
+        For Each row As InterferenceRow In context.Rows
+
+            Dim item As New System.Windows.Forms.ListViewItem(row.IndexText)
+            item.SubItems.Add(row.OccurrenceNameA)
+            item.SubItems.Add(row.OccurrenceNameB)
+            item.SubItems.Add(row.VolumeRawText)
+            item.Tag = row
+
+            listView.Items.Add(item)
+
+        Next
+
+    End If
+
+    context.ToggleButton.Text = "Detailed view"
+
+    context.TopLabel.Text = _
+        "Assembly: " & context.AssemblyName & vbCrLf & _
+        "Checked occurrences: " & context.CheckedOccurrenceCount.ToString() & _
+        "    Interference results: " & context.ResultCount.ToString() & _
+        "    Display mode: simple interference list"
+
+    listView.EndUpdate()
+	context.SuppressSelectionEvents = False
+
+End Sub
+
+
+Sub FillDetailedList(ByVal context As InterferenceUiContext)
+
+    Dim listView As System.Windows.Forms.ListView = context.ListViewControl
+	context.SuppressSelectionEvents = True
+
+    listView.BeginUpdate()
+    listView.Items.Clear()
+    listView.Columns.Clear()
+
+    listView.Columns.Add("#", 45)
+    listView.Columns.Add("Document A", 150)
+    listView.Columns.Add("Occurrence A", 170)
+    listView.Columns.Add("Path A", 270)
+    listView.Columns.Add("Document B", 170)
+    listView.Columns.Add("Occurrence B", 190)
+    listView.Columns.Add("Path B", 270)
+    listView.Columns.Add("VolumeRaw", 140)
+    listView.Columns.Add("Document Pair", 300)
+
+    If context.Rows.Count = 0 Then
+
+        Dim item As New System.Windows.Forms.ListViewItem("-")
+        item.SubItems.Add("No interference detected")
+        item.SubItems.Add("")
+        item.SubItems.Add("")
+        item.SubItems.Add("")
+        item.SubItems.Add("")
+        item.SubItems.Add("")
+        item.SubItems.Add("0")
+        item.SubItems.Add("")
+        listView.Items.Add(item)
+
+    Else
+
+        For Each row As InterferenceRow In context.Rows
+
+            Dim item As New System.Windows.Forms.ListViewItem(row.IndexText)
+            item.SubItems.Add(row.DocumentA)
+            item.SubItems.Add(row.OccurrenceNameA)
+            item.SubItems.Add(row.OccurrencePathA)
+            item.SubItems.Add(row.DocumentB)
+            item.SubItems.Add(row.OccurrenceNameB)
+            item.SubItems.Add(row.OccurrencePathB)
+            item.SubItems.Add(row.VolumeRawText)
+            item.SubItems.Add(row.DocumentPair)
+            item.Tag = row
+
+            listView.Items.Add(item)
+
+        Next
+
+    End If
+
+    context.ToggleButton.Text = "Simple view"
+
+    context.TopLabel.Text = _
+        "Assembly: " & context.AssemblyName & vbCrLf & _
+        "Checked occurrences: " & context.CheckedOccurrenceCount.ToString() & _
+        "    Interference results: " & context.ResultCount.ToString() & _
+        "    Display mode: detailed interference list"
+
+    listView.EndUpdate()
+	context.SuppressSelectionEvents = False
+
+End Sub
+
+
+Sub CloseButton_Click(ByVal sender As Object, ByVal e As EventArgs)
+
+    Try
+        Dim btn As System.Windows.Forms.Button = CType(sender, System.Windows.Forms.Button)
+        Dim frm As System.Windows.Forms.Form = CType(btn.FindForm(), System.Windows.Forms.Form)
+
+        If Not frm Is Nothing Then
+            frm.Close()
+        End If
+    Catch
+        ' Ignore close handler errors.
+    End Try
+
+End Sub
+
+Sub ResultForm_FormClosed(ByVal sender As Object, ByVal e As System.Windows.Forms.FormClosedEventArgs)
+
+    Try
+        ClearOverlapGraphics(InterferenceInspectorRuntime.CurrentContext)
+		ClearPairHighlight(InterferenceInspectorRuntime.CurrentContext)
+
+        InterferenceInspectorRuntime.CurrentForm = Nothing
+        InterferenceInspectorRuntime.CurrentContext = Nothing
+    Catch
+        ' Ignore cleanup errors.
+    End Try
+
+End Sub
+
+
+Function SafeOccurrenceName(ByVal occ As ComponentOccurrence) As String
+
+    Try
+        If occ Is Nothing Then
+            Return "<null occurrence>"
+        End If
+
+        Return occ.Name
+    Catch
+        Return "<occurrence name unavailable>"
+    End Try
+
+End Function
+
+
+Function SafeOccurrenceDocumentName(ByVal occ As ComponentOccurrence) As String
+
+    Try
+        If occ Is Nothing Then
+            Return "<null occurrence>"
+        End If
+
+        If occ.Definition Is Nothing Then
+            Return "<definition unavailable>"
+        End If
+
+        If occ.Definition.Document Is Nothing Then
+            Return "<document unavailable>"
+        End If
+
+        Return occ.Definition.Document.DisplayName
+    Catch
+        Return "<document name unavailable>"
+    End Try
+
+End Function
+
+
+Function SafeOccurrencePathByParentChain(ByVal occ As ComponentOccurrence) As String
+
+    Try
+        If occ Is Nothing Then
+            Return "<null occurrence>"
+        End If
+
+        Dim names As New List(Of String)()
+        Dim current As ComponentOccurrence = occ
+
+        Do While Not current Is Nothing
+            names.Insert(0, current.Name)
+
+            Try
+                current = current.ParentOccurrence
+            Catch
+                current = Nothing
+            End Try
+        Loop
+
+        If names.Count = 0 Then
+            Return SafeOccurrenceName(occ)
+        End If
+
+        Return JoinStringList(names, " / ")
+
+    Catch
+        Return SafeOccurrenceName(occ)
+    End Try
+
+End Function
+
+
+Function JoinStringList(ByVal items As List(Of String), ByVal separator As String) As String
+
+    Dim sb As New System.Text.StringBuilder()
+
+    For i As Integer = 0 To items.Count - 1
+        If i > 0 Then
+            sb.Append(separator)
+        End If
+
+        sb.Append(items(i))
+    Next
+
+    Return sb.ToString()
+
+End Function
+
+
+Function SafeDocumentDisplayName(ByVal doc As Document) As String
+
+    Try
+        If doc Is Nothing Then
+            Return "<null document>"
+        End If
+
+        Return doc.DisplayName
+    Catch
+        Return "<document display name unavailable>"
+    End Try
+
+End Function
+
+
+Function SafeInterferenceVolume(ByVal result As InterferenceResult) As Double
+
+    Try
+        Return result.Volume
+    Catch
+        Return 0.0
+    End Try
+
+End Function
+
+
+Function MakeUnorderedPairKey(ByVal valueA As String, ByVal valueB As String) As String
+
+    Dim a As String = ""
+
+    If Not valueA Is Nothing Then
+        a = valueA
+    End If
+
+    Dim b As String = ""
+
+    If Not valueB Is Nothing Then
+        b = valueB
+    End If
+
+    If String.Compare(a, b, StringComparison.OrdinalIgnoreCase) <= 0 Then
+        Return a & " | " & b
+    Else
+        Return b & " | " & a
+    End If
+
+End Function
+
+
+Function FormatDoubleInvariant(ByVal value As Double) As String
+
+    Return value.ToString("G12", System.Globalization.CultureInfo.InvariantCulture)
+
+End Function
+
+
+Public Class InterferenceRow
+
+    Public IndexText As String
+    Public DocumentA As String
+    Public OccurrenceNameA As String
+    Public OccurrencePathA As String
+    Public DocumentB As String
+    Public OccurrenceNameB As String
+    Public OccurrencePathB As String
+    Public VolumeRawText As String
+    Public DocumentPair As String
+    Public OccurrenceA As ComponentOccurrence
+    Public OccurrenceB As ComponentOccurrence
+	Public Result As InterferenceResult
+    Public InterferenceBodyCopy As SurfaceBody
+	
+End Class
+
+
+Public Class InterferenceUiContext
+
+	Public Application As Inventor.Application
+	Public AssemblyDocument As AssemblyDocument
+	Public HighlightSetA As HighlightSet
+	Public HighlightSetB As HighlightSet
+	Public ListViewControl As System.Windows.Forms.ListView
+    Public ToggleButton As System.Windows.Forms.Button
+	Public OverlapButton As System.Windows.Forms.Button
+    Public TopLabel As System.Windows.Forms.Label
+    Public Rows As List(Of InterferenceRow)
+    Public AssemblyName As String
+    Public CheckedOccurrenceCount As Integer
+    Public ResultCount As Integer
+    Public IsDetailed As Boolean
+	Public SuppressSelectionEvents As Boolean
+	Public OverlapClientGraphics As ClientGraphics
+	Public OverlapRowKey As String
+	Public OverlapGraphicsSerial As Integer
+	Public IsOverlapShown As Boolean
+
+End Class
+
+Public Class InterferenceInspectorRuntime
+
+    Public Shared CurrentForm As System.Windows.Forms.Form
+    Public Shared CurrentContext As InterferenceUiContext
+	Public Shared CurrentOwnerWindow As InventorWindowWrapper
+
+End Class
+
+Public Class InventorWindowWrapper
+    Implements System.Windows.Forms.IWin32Window
+
+    Private _handle As IntPtr
+
+    Public Sub New(ByVal handle As IntPtr)
+        _handle = handle
+    End Sub
+
+    Public ReadOnly Property Handle As IntPtr Implements System.Windows.Forms.IWin32Window.Handle
+        Get
+            Return _handle
+        End Get
+    End Property
+
+End Class
