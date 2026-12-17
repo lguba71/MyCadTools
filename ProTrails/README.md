@@ -1,67 +1,67 @@
 # ProTrails
 
-PowerShell-based batch automation and engineering checks for PTC Creo Parametric.
+PowerShell-alapú kötegelt CAD-automatizálás és mérnöki ellenőrzés PTC Creo Parametric környezetben.
 
-**Status: Research and development — not yet a software release.**  
-Current test platform: Creo Parametric 7.0.0.0, ProTrail 7.63 and Windows PowerShell 5.1.
+**Állapot: kutatás és fejlesztés – még nincs nyilvános programkiadás.**  
+Jelenlegi tesztkörnyezet: Creo Parametric 7.0.0.0, ProTrail 7.63 és Windows PowerShell 5.1.
 
-## Project objective
+## A projekt célja
 
-The project investigates how the existing ProTrail utility can be combined with PowerShell and Creo-specific trail actions to automate repetitive CAD tasks, prepare manufacturing documentation and support engineering release checks.
+A projekt azt vizsgálja, hogyan kombinálható a meglévő ProTrail segédprogram a PowerShell-lel és a Creo-specifikus trail műveletekkel az ismétlődő CAD-feladatok automatizálása, a gyártási dokumentáció előállítása és a mérnöki jóváhagyást megelőző ellenőrzések támogatása érdekében.
 
-The aim is to provide reusable workflows for local CAD files, without requiring manual interaction for every model or drawing.
+A cél olyan újrafelhasználható munkafolyamatok kialakítása, amelyek helyi CAD-fájlokon végezhetők el anélkül, hogy minden egyes modellt vagy rajzot külön, kézzel kellene feldolgozni.
 
-## Verified results
+## Igazolt teszteredmények
 
-The following results are based on practical tests with Creo 7, including unattended playback.
+Az alábbi eredmények a Creo 7 környezetben végzett gyakorlati teszteken alapulnak, beleértve a felhasználói beavatkozás nélküli trail-végrehajtást is.
 
-| Operation | Object type | Result |
+| Művelet | Objektumtípus | Eredmény |
 | --- | --- | --- |
-| Object selection and filtering | Parts, assemblies, drawings | Tested |
-| Model information and regeneration | Parts | Tested |
-| Mass properties | Parts | Tested |
-| Parameter export | Parts | TXT and CSV generated |
-| Normal model save | Parts | Tested using a custom trail action |
-| Unit-system conversion | Parts | Tested using a custom trail action; regeneration must be checked |
-| STEP, IGES, STL, DXF export | Parts | Export tested |
-| PDF, DXF, DWG export | Drawings | Export tested; output depends on configuration |
-| ProductView (PVZ) export | Drawings | Tested |
-| HP-GL/2 plot data extraction | Drawings | Tested through PVZ extraction and decompression |
-| STEP export | Assemblies | Imported into Inventor with component structure |
-| IGES export | Assemblies | Imported into Inventor as multiple solid bodies with suitable import settings |
-| STL export | Assemblies | Mesh imported into Creo and Inventor |
-| ProductView (PVZ) export | Assemblies | Model tree and component names preserved in Creo View Express |
-| Global interference | Assemblies | Calculation tested; automated report extraction pending |
+| Objektumok kiválasztása és szűrése | Alkatrészek, összeállítások, rajzok | Tesztelve |
+| Modellinformációk lekérdezése és regenerálás | Alkatrészek | Tesztelve |
+| Tömegtulajdonságok lekérdezése | Alkatrészek | Tesztelve |
+| Paraméterexport | Alkatrészek | TXT- és CSV-fájl előállítása |
+| Normál modellmentés (Save) | Alkatrészek | Egyedi trail művelettel tesztelve |
+| Mértékegységrendszer módosítása | Alkatrészek | Egyedi trail művelettel tesztelve; a regenerálás eredményét ellenőrizni kell |
+| STEP, IGES, STL, DXF export | Alkatrészek | Export tesztelve |
+| PDF, DXF, DWG export | Rajzok | Export tesztelve; a kimenet konfigurációfüggő |
+| ProductView (PVZ) export | Rajzok | Tesztelve |
+| HP-GL/2 plotadatok kinyerése | Rajzok | A PVZ tartalmának kinyerésével és kitömörítésével tesztelve |
+| STEP export | Összeállítások | Inventorba visszaolvasható, a komponensstruktúra megmarad |
+| IGES export | Összeállítások | Megfelelő importbeállításokkal többtestű alkatrészként olvasható be az Inventorba |
+| STL export | Összeállítások | A háromszöghálós modell visszaolvasása Creo és Inventor környezetben tesztelve |
+| ProductView (PVZ) export | Összeállítások | A modellfa és a komponensnevek megmaradnak a Creo View Expressben |
+| Globális ütközésvizsgálat (Global Interference) | Összeállítások | A számítás tesztelve; az eredmény automatikus kinyerése még hátravan |
 
-These tests establish feasibility, not comprehensive production validation. Export profiles, drawing formats, pen tables, version compatibility and multi-sheet handling require further testing. Physical plotter compatibility of extracted HP-GL/2 data has not yet been verified.
+A tesztek a műszaki megvalósíthatóságot igazolják, nem jelentenek teljes körű üzemi validálást. Az exportprofilok, rajzformátumok és rajzkeretek, tolltáblázatok (pen table), verziókompatibilitás és többlapos rajzok kezelése további vizsgálatot igényel. A kinyert HP-GL/2 adatok fizikai plotterekkel való kompatibilitása még nincs igazolva.
 
-## Automation approach
+## Az automatizálás felépítése
 
-- PowerShell: input selection, batch orchestration, configuration and result validation.
-- ProTrail: model retrieval, trail generation and Creo execution.
-- Custom trail actions: replacement of legacy commands where required by the current Creo interface.
-- J-Link: a possible extension for operations requiring more reliable access to model data.
+- **PowerShell:** bemeneti fájlok kiválasztása, kötegelt műveletek vezérlése, konfigurációkezelés és eredményellenőrzés.
+- **ProTrail:** modellek betöltésének előkészítése, trail-fájlok generálása és a Creo futtatása.
+- **Egyedi trail műveletek:** az elavult parancsok kiváltása, ahol azt a jelenlegi Creo kezelőfelülete szükségessé teszi.
+- **J-Link:** lehetséges továbbfejlesztési irány a modelladatokhoz megbízhatóbb hozzáférést igénylő műveleteknél.
 
-A planned engineering release check will report interfering component pairs and prevent automated release/export when interference is detected or the check cannot be verified.
+A tervezett mérnöki jóváhagyási ellenőrzés riportot készít az egymással átfedésben lévő alkatrészpárokról, és megakadályozza az automatikus jóváhagyást vagy exportálást, ha átfedést talál, illetve ha az ellenőrzés eredménye nem igazolható.
 
-## Remaining work
+## Hátralévő feladatok
 
-- Adapt parameter creation and modification to the current Creo parameter interface.
-- Complete interference report extraction and PASS/FAIL handling.
-- Test assembly mass properties, material operations, family tables and remaining import/export functions.
-- Map export profiles, plotter configuration files (PCF), pen tables (PNT) and drawing formats (FRM).
-- Implement reusable scripts, setup/configuration and regression tests.
+- A paraméterek létrehozásának és módosításának adaptálása a jelenlegi Creo paraméterkezelő felülethez.
+- Az ütközésvizsgálati riport automatikus kinyerése és a PASS/FAIL eredmények kezelése.
+- Az összeállítások tömegtulajdonságainak, az anyagkezelésnek, a Family Table funkcióknak és a további import- és exportműveleteknek a tesztelése.
+- Az exportprofilok, plotter-konfigurációs fájlok (PCF), tolltáblázatok (PNT) és rajzformátumok (FRM) feltérképezése.
+- Újrafelhasználható PowerShell-szkriptek, telepítési és konfigurációs megoldások, valamint regressziós tesztek elkészítése.
 
-## Version strategy
+## Verziókezelési stratégia
 
-Development currently targets Creo 7. A future migration to a newer Creo version will be handled by adapting the active implementation and archiving the previous platform files.
+A fejlesztés jelenleg a Creo 7 platformra összpontosít. Egy későbbi, újabb Creo-verzióra történő átálláskor az aktív megvalósítás adaptálásra kerül, a korábbi platformhoz tartozó fájlok pedig archiválva lesznek.
 
-## Availability and licensing
+## Elérhetőség és licencelés
 
-No downloadable ProTrails software is published yet. This page documents the development progress and verified results.
+Jelenleg még nincs közzétéve letölthető ProTrails programcsomag. Ez az oldal a fejlesztés előrehaladását és az igazolt teszteredményeket dokumentálja.
 
-ProTrail 7.63 is an existing third-party utility by Olaf Corten. This project is not an official PTC product and does not redistribute the ProTrail executable. Any future scripts and their licensing terms will be documented separately.
+A ProTrail 7.63 Olaf Corten által készített, már létező külső segédprogram. A jelen projekt nem hivatalos PTC-termék, és nem terjeszti tovább a ProTrail futtatható állományát. A később közzétett szkriptek és azok licencfeltételei külön dokumentálásra kerülnek.
 
-Always use test copies of CAD files and validate results before applying automated operations to production data.
+Az automatizált műveleteket mindig a CAD-fájlok tesztmásolatain célszerű kipróbálni, és az eredményeket az éles alkalmazás előtt ellenőrizni kell.
 
-Maintainer: Lajos Guba.
+Fejlesztő és karbantartó: Guba Lajos.
